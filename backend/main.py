@@ -418,9 +418,14 @@ async def chat(request: Request, data: ChatRequest, x_device_id: str = Header(..
         system_prompt += f"\n\n{program_context}"
 
     try:
+        # Haiku 5.5 always runs adaptive thinking, and that thinking counts toward
+        # max_tokens — so the cap is much higher than the old 1024 or a long answer
+        # gets cut off mid-thought. Effort is set explicitly (not left to the
+        # default) so a future default change can't silently alter cost/quality.
         result = claude_client.messages.create(
-            model="claude-haiku-4-5",  # haiku is fast/cheap; swap to sonnet for richer answers
-            max_tokens=1024,
+            model="claude-haiku-5-5",
+            max_tokens=8000,
+            output_config={"effort": "medium"},
             system=system_prompt,
             messages=messages,
         )
@@ -437,7 +442,28 @@ async def chat(request: Request, data: ChatRequest, x_device_id: str = Header(..
             detail="The AI advisor is temporarily unavailable. Please try again shortly.",
         )
 
-    assistant_text = result.content[0].text
+    # A refusal comes back as a normal 200 with no usable answer, so check for it
+    # before reading content. Haiku 5.5 has no server-side fallback model, so we
+    # handle it here with a friendly message instead of surfacing an empty reply.
+    if result.stop_reason == "refusal":
+        logger.warning("Claude declined /chat request: %s", result.stop_details)
+        raise HTTPException(
+            status_code=422,
+            detail="The advisor couldn't answer that one. Try rephrasing your question.",
+        )
+
+    # Pick out text blocks by type rather than taking content[0]: with thinking
+    # on, the response usually starts with a (hidden, empty) thinking block, so
+    # content[0] is no longer the answer.
+    assistant_text = "".join(
+        block.text for block in result.content if block.type == "text"
+    ).strip()
+    if not assistant_text:
+        logger.error("Claude returned no text (stop_reason=%s)", result.stop_reason)
+        raise HTTPException(
+            status_code=502,
+            detail="The AI advisor is temporarily unavailable. Please try again shortly.",
+        )
 
     # Persist the exchange to SQLite when the caller supplies a session_id.
     # WHY check existing messages before updating the title:

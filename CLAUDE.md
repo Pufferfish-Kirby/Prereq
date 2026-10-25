@@ -14,7 +14,7 @@ Prereq is an AI-powered course planning tool that helps University of Toronto st
 - **Frontend:** React with TypeScript (Vite)
 - **Backend:** Python with FastAPI
 - **Database:** SQLite (via SQLAlchemy ORM)
-- **AI:** Anthropic Claude API (claude-sonnet-4-6) for conversational course advising
+- **AI:** Anthropic Claude API (claude-haiku-5-5) for conversational course advising
 - **Styling:** Tailwind CSS
 
 ### Live Deployment (Beta)
@@ -240,8 +240,11 @@ myuoft/
 ## AI Integration Details
 
 ### Model Selection
-- **Conversational advising (chat):** `claude-sonnet-4-6` — fast, cheap, good at dialogue
-- **Complex plan generation:** `claude-sonnet-4-6` with extended system prompt — for generating multi-year plans with constraint satisfaction
+- **Conversational advising (chat):** `claude-haiku-5-5` at `effort: "medium"` — fast, cheap, good at dialogue.
+  Haiku 5.5 always thinks (adaptive), so: read response text by block `type` (never `content[0]`),
+  leave headroom in `max_tokens` for thinking, don't send `temperature`/`top_p`/`top_k` or assistant
+  prefills (both 400), and check `stop_reason == "refusal"` (no server-side fallback on Haiku).
+- **Complex plan generation:** start with `claude-haiku-5-5` at `effort: "high"`; move to `claude-sonnet-5-5` only if evals show Haiku can't handle the constraint satisfaction
 - **Embeddings for course search:** Use `voyage-3` or OpenAI `text-embedding-3-small` to embed course descriptions, then store in SQLite (Phase 1) or pgvector (Phase 2)
 
 ### System Prompt Strategy
