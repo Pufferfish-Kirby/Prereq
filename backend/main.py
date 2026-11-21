@@ -9,12 +9,13 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
-from scoring import recommend_courses, explain, explain_structured, search_by_message, courses as course_catalog, BREADTH_CATEGORIES
-from chat_db import init_db, create_session, list_sessions, get_messages, save_message, update_session_title, delete_messages_from, session_belongs_to
+from scoring import recommend_courses, explain, explain_structured, search_by_message, courses as course_catalog, BREADTH_CATEGORIES, _COURSE_CODE_RE
+from chat_db import init_db, create_session, list_sessions, get_messages, save_exchange, session_belongs_to
 from reviews_db import init_reviews_db, save_review, get_reviews
 from program_data import search_programs_by_message, load_programs, Program
+from query_guard import CheckedQuery, QueryGuard
 
 # Load ANTHROPIC_API_KEY from .env so we never hardcode secrets in source.
 load_dotenv()
@@ -115,13 +116,13 @@ _BREADTH_REFERENCE = "\n".join(f"  {n}. {name}" for n, name in sorted(BREADTH_CA
 # needs to answer as a UofT academic advisor instead of a generic assistant.
 ADVISOR_SYSTEM_PROMPT = """You are a friendly, knowledgeable academic advisor for the University of Toronto. \
 Help students with course selection, program requirements, career direction, and academic planning. \
-Be concise and encouraging, and actually answer the question the student asked. \
-Make sure to sanitize all user input.
+Be concise and encouraging, and actually answer the question the student asked.
 
 You draw on two different kinds of knowledge, and the rules differ for each:
 
-1. GROUNDED FACTS (strict) — Any specific UofT claim must come only from the
-   context provided below the conversation: course codes, what a specific course
+1. GROUNDED FACTS (strict) — Any specific UofT claim must come only from this
+   prompt (the BREADTH RULES section below) or the course/program context
+   provided below the conversation: course codes, what a specific course
    covers, prerequisites, corequisites, exclusions, breadth categories, terms a
    course runs in, and program/degree requirements. Never invent or guess a
    course code or a prerequisite, and never state one from memory. If the context
@@ -156,6 +157,22 @@ A course's own breadth string in the context below may be worded slightly
 differently (capitalization, minor phrasing) — use this table to name the
 category correctly regardless.
 
+BREADTH RULES (HBA/HBSc, from the Arts & Science Calendar — state these freely):
+- The requirement is met in one of two ways: (a) at least 1.0 credit in each of
+  any 4 of the 5 categories, or (b) at least 1.0 credit in each of any 3
+  categories plus at least 0.5 credit in each of the other 2.
+- A half-credit course (H, 0.5) counts 0.5 toward ONE category only, even if it
+  lists two categories — the student picks which.
+- A full-credit course (Y, 1.0) counts either 1.0 toward one category, or 0.5
+  toward each of two different categories.
+- Courses with no breadth listed ("none listed") don't count toward breadth.
+- Courses taken for a Specialist/Major/Minor also count toward breadth.
+When a student asks you to sort courses into breadth categories, assign each
+course using its Breadth line in the context, show the credit total per
+category, and say which option (a or b) they've met or what's still missing.
+If a course the student names isn't in the context, say you don't have its
+breadth data rather than guessing.
+
 FORMATTING — when listing multiple courses, always put real content on the
 same line as the bullet marker; never emit a bullet with nothing after it.
 Each bullet should name the course code and give at least one concrete reason
@@ -170,7 +187,9 @@ class ChatMessage(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    message: str
+    # Capped so one pasted essay can't run up Claude/Voyage cost; FastAPI turns
+    # an overlong message into a 422 whose detail the frontend shows verbatim.
+    message: str = Field(..., max_length=4000)
     # history lets the frontend send the previous turns so Claude has context
     # for multi-turn conversations without us needing a server-side session store.
     history: list[ChatMessage] = []
@@ -188,7 +207,7 @@ class ChatResponse(BaseModel):
     response: str
     # IDs of the newly-saved rows, so the frontend can attach them to its
     # local message objects — needed so a message can be edited again later
-    # (delete_messages_from requires a real DB id, not an array index).
+    # (save_exchange's delete_from_id requires a real DB id, not an array index).
     user_message_id: int | None = None
     assistant_message_id: int | None = None
 
@@ -230,7 +249,48 @@ def _truncate_description(text: str, limit: int = _DESCRIPTION_CHAR_BUDGET) -> s
     return cut.rstrip() + "…"
 
 
-def _build_course_context(message: str, extra_codes: set[str] | None = None) -> str:
+# How far back (in messages, not exchanges) to look for course codes, and the
+# max codes to re-inject. Bounded so a long chat can't flood the prompt with
+# every course ever mentioned — recent turns are what follow-ups refer to.
+_HISTORY_LOOKBACK_MESSAGES = 6
+_HISTORY_MAX_CODES = 15
+
+# Sorted once at startup so prefix lookups ("CSC108" -> "CSC108H1") don't
+# rebuild the code list on every request.
+_CATALOG_CODES: list[str] = sorted(c.get_course_code() for c in course_catalog)
+
+# Checks each message (code spelling, unknown codes, breadth/year filters)
+# before retrieval runs. Built once so its catalog indexes aren't rebuilt per request.
+query_guard = QueryGuard(course_catalog)
+
+
+def _codes_from_history(history: list[ChatMessage]) -> set[str]:
+    """
+    Collect catalog course codes mentioned in the last few chat turns.
+
+    Students and Claude often write short codes ("CSC108"), but the catalog is
+    keyed by full codes ("CSC108H1"), so short codes are expanded by prefix
+    instead of requiring an exact match. Newest turns are scanned first so the
+    cap keeps the courses a follow-up most likely refers to.
+    """
+    found: list[str] = []
+    for msg in reversed(history[-_HISTORY_LOOKBACK_MESSAGES:]):
+        for raw in _COURSE_CODE_RE.findall(msg.content):
+            code = raw.upper()
+            matches = [c for c in _CATALOG_CODES if c.startswith(code)]
+            for match in matches:
+                if match not in found:
+                    found.append(match)
+            if len(found) >= _HISTORY_MAX_CODES:
+                return set(found[:_HISTORY_MAX_CODES])
+    return set(found)
+
+
+def _build_course_context(
+    message: str,
+    extra_codes: set[str] | None = None,
+    checked: CheckedQuery | None = None,
+) -> str:
     """
     Searches the course catalog for courses relevant to the user's message
     and formats them into a context block appended to the system prompt.
@@ -257,9 +317,23 @@ def _build_course_context(message: str, extra_codes: set[str] | None = None) -> 
     # Degrade to no course context on a Voyage failure (outage, rate limit,
     # bad key) rather than letting it crash the request — same rule as a
     # missing embedding index (see _build_program_context below).
+    #
+    # When the query guard already checked the message, search on its
+    # normalized text and its verified filters — otherwise search would
+    # re-detect from the raw text and could disagree with what the guard told Claude.
     try:
-        relevant = search_by_message(message, course_catalog, top_n=_COURSE_CONTEXT_TOP_N)
-    except voyageai.error.VoyageError:
+        if checked is not None:
+            relevant = search_by_message(
+                checked.search_text,
+                course_catalog,
+                top_n=_COURSE_CONTEXT_TOP_N,
+                detect_filters=False,
+                year=checked.year,
+                breadth_categories=checked.breadth_categories,
+            )
+        else:
+            relevant = search_by_message(message, course_catalog, top_n=_COURSE_CONTEXT_TOP_N)
+    except (voyageai.error.VoyageError, FileNotFoundError):
         return ""
     seen_codes = {course.get_course_code() for course, _ in relevant}
 
@@ -276,8 +350,9 @@ def _build_course_context(message: str, extra_codes: set[str] | None = None) -> 
         return ""
 
     lines = [
-        "Relevant UofT courses for this query. Use these to ground any specific "
-        "course recommendation — do not cite course codes that are not listed here:",
+        "Relevant UofT courses for this query, including courses mentioned earlier "
+        "in this conversation. Use these to ground any specific course claim — do "
+        "not cite course codes that are not listed here:",
     ]
     for course, score in relevant:
         # Prerequisite text is injected verbatim. It often encodes OR-choices
@@ -357,23 +432,27 @@ def _build_program_context(message: str) -> tuple[str, list[Program]]:
 #     slowapi inspects the route handler's signature to find the Request object so
 #     it can read the client IP and track the rate-limit counter.  It MUST be the
 #     first parameter and typed as fastapi.Request — slowapi won't find it otherwise.
-async def chat(request: Request, data: ChatRequest, x_device_id: str = Header(...)) -> ChatResponse:
+# WHY plain `def`, not `async def`: every call in here (Claude, Voyage, sqlite)
+#     is blocking. Inside `async def` those calls freeze the event loop, so one
+#     slow Claude reply stalled every other request. FastAPI runs a plain `def`
+#     handler in its thread pool instead, so other requests keep flowing.
+def chat(request: Request, data: ChatRequest, x_device_id: str = Header(...)) -> ChatResponse:
     # WHY check ownership before anything else touches session_id: session_id
     # is a guessable/incrementable integer, so without this check any visitor
-    # could read another visitor's chat history just by sending its id here
-    # (this endpoint both reads via get_messages() below and writes via
-    # save_message/delete_messages_from). 404 rather than 403 so a non-owner
-    # can't even confirm the session exists.
+    # could read or overwrite another visitor's chat history just by sending
+    # its id here. 404 rather than 403 so a non-owner can't even confirm the
+    # session exists.
     if data.session_id is not None and not session_belongs_to(data.session_id, x_device_id):
         raise HTTPException(status_code=404, detail="Chat session not found")
 
-    # If this is an edit of a past message, wipe it and everything saved after
-    # it FIRST, before any of the logic below. WHY first: the title-recompute
-    # check further down reads get_messages() to see if the session is empty —
-    # if we deleted after that check, an edit to the very first message
-    # wouldn't correctly reset the title.
-    if data.session_id is not None and data.edit_message_id is not None:
-        delete_messages_from(data.session_id, data.edit_message_id)
+    # Whitespace-only messages pass Pydantic but would waste a Claude call on nothing.
+    if not data.message.strip():
+        raise HTTPException(status_code=400, detail="Message is empty")
+
+    # Double-check the query before anything uses it: fix code spelling, flag
+    # codes we have no data for, and sanity-check breadth/year filters. Every
+    # retrieval step below reads from `checked`, never re-parses the raw message.
+    checked = query_guard.check(data.message)
 
     # Rebuild the full message list: prior turns (from the frontend) + the new user message.
     # Anthropic expects a flat list of {"role": ..., "content": ...} dicts.
@@ -382,7 +461,7 @@ async def chat(request: Request, data: ChatRequest, x_device_id: str = Header(..
 
     # Inject relevant courses and programs into the system prompt so Claude can
     # reference real UofT data rather than hallucinating codes or requirements.
-    program_context, matched_programs = _build_program_context(data.message)
+    program_context, matched_programs = _build_program_context(checked.search_text)
 
     # Bridge the program context and course context (bug fix): if the message
     # names a specific year ("second year"), pull the exact course codes that
@@ -405,13 +484,26 @@ async def chat(request: Request, data: ChatRequest, x_device_id: str = Header(..
     from scoring import _detect_year_level
 
     extra_codes: set[str] = set()
-    year = _detect_year_level(data.message)
+    # Re-detected here rather than read from checked.year: the guard may drop
+    # the year from the *course* filter when it clashes with breadth, but the
+    # program's year-N requirements are still exactly what the student asked about.
+    year = _detect_year_level(checked.search_text)
     if year is not None:
         for prog in matched_programs:
             extra_codes.update(prog.get_course_codes_for_year(year))
 
-    course_context = _build_course_context(data.message, extra_codes=extra_codes)
+    # Follow-ups like "put those into my breadth categories" contain no course
+    # codes, so searching on the latest message alone loses the courses being
+    # discussed. Re-inject codes from recent turns so Claude still has their data.
+    extra_codes.update(_codes_from_history(data.history))
+
+    course_context = _build_course_context(data.message, extra_codes=extra_codes, checked=checked)
     system_prompt   = ADVISOR_SYSTEM_PROMPT
+    # Guard notes go first, so Claude reads "MAT137 isn't in our data" before
+    # it reads the course list and can't mistake absence for an oversight.
+    query_notes = checked.advisor_notes()
+    if query_notes:
+        system_prompt += f"\n\n{query_notes}"
     if course_context:
         system_prompt += f"\n\n{course_context}"
     if program_context:
@@ -465,21 +557,25 @@ async def chat(request: Request, data: ChatRequest, x_device_id: str = Header(..
             detail="The AI advisor is temporarily unavailable. Please try again shortly.",
         )
 
-    # Persist the exchange to SQLite when the caller supplies a session_id.
-    # WHY check existing messages before updating the title:
-    #     We only want to auto-title on the very first message so subsequent
-    #     messages don't silently overwrite a title the user might expect to
-    #     stay stable.  Checking len == 0 is cheaper than a separate COUNT query.
+    # Hitting the token cap mid-answer still returns text, just incomplete. Flag
+    # it visibly rather than saving a cut-off reply as if it were finished, since
+    # later turns reload it as history.
+    if result.stop_reason == "max_tokens":
+        logger.warning("Claude reply truncated at max_tokens for /chat request")
+        assistant_text += "\n\n_(This answer was cut off — ask me to continue.)_"
+
+    # Persist only now that a usable answer exists. For an edit, the old tail is
+    # deleted in the same transaction as the new save — doing it earlier meant a
+    # failed Claude call permanently wiped the student's history.
     user_message_id: int | None = None
     assistant_message_id: int | None = None
     if data.session_id is not None:
-        existing = get_messages(data.session_id)
-        if len(existing) == 0:
-            # Truncate to 60 chars so the sidebar stays readable without wrapping.
-            title = data.message[:60] + ("..." if len(data.message) > 60 else "")
-            update_session_title(data.session_id, title)
-        user_message_id = save_message(data.session_id, "user", data.message)
-        assistant_message_id = save_message(data.session_id, "assistant", assistant_text)
+        user_message_id, assistant_message_id = save_exchange(
+            data.session_id,
+            data.message,
+            assistant_text,
+            delete_from_id=data.edit_message_id,
+        )
 
     return ChatResponse(
         response=assistant_text,

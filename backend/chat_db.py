@@ -199,6 +199,56 @@ def delete_messages_from(session_id: int, message_id: int) -> None:
         conn.close()
 
 
+def save_exchange(
+    session_id: int,
+    user_content: str,
+    assistant_content: str,
+    delete_from_id: Optional[int] = None,
+) -> tuple[int, int]:
+    """
+    Save one user/assistant exchange (optionally replacing an edited tail) atomically.
+
+    The delete, auto-title and both inserts run in ONE transaction, so a crash
+    or error halfway can't leave the session with the old tail deleted but no
+    new reply saved. Called only after Claude has answered, so a failed API call
+    never touches stored history.
+
+    Returns: (user_message_id, assistant_message_id)
+    """
+    conn = _get_conn()
+    try:
+        # `with conn` commits on success and rolls everything back on any exception.
+        with conn:
+            if delete_from_id is not None:
+                conn.execute(
+                    "DELETE FROM chat_messages WHERE session_id = ? AND id >= ?",
+                    (session_id, delete_from_id),
+                )
+            # Auto-title only when this is the session's first exchange (including
+            # an edit of the very first message), so later turns never overwrite it.
+            remaining = conn.execute(
+                "SELECT COUNT(*) FROM chat_messages WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()[0]
+            if remaining == 0:
+                # Truncate to 60 chars so the sidebar stays readable without wrapping.
+                title = user_content[:60] + ("..." if len(user_content) > 60 else "")
+                conn.execute(
+                    "UPDATE chat_sessions SET title = ? WHERE id = ?", (title, session_id)
+                )
+            user_cursor = conn.execute(
+                "INSERT INTO chat_messages (session_id, role, content) VALUES (?, 'user', ?)",
+                (session_id, user_content),
+            )
+            assistant_cursor = conn.execute(
+                "INSERT INTO chat_messages (session_id, role, content) VALUES (?, 'assistant', ?)",
+                (session_id, assistant_content),
+            )
+        return user_cursor.lastrowid, assistant_cursor.lastrowid
+    finally:
+        conn.close()
+
+
 def update_session_title(session_id: int, title: str) -> None:
     """
     Overwrite a session's title.

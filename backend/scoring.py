@@ -2,6 +2,9 @@
 import json
 import re
 from pathlib import Path
+
+import voyageai
+
 from reviews_db import get_avg_rating
 
 # Use __file__ so this works regardless of which directory the process is launched from.
@@ -851,31 +854,86 @@ BREADTH_CATEGORIES: dict[int, str] = {
     5: "The Physical and Mathematical Universes",
 }
 
-# Matches "breadth", "breadth category/categories", "breadth requirement(s)".
-# The number itself is pulled out separately, from just after this match —
-# keeping detection and number-extraction as two simple regexes.
+# Match explicit breadth labels, including the common BR shorthand.
+# Requiring a label keeps unrelated numbers out of the category filter.
 _BREADTH_KEYWORD_RE = re.compile(
-    r"\bbreadth(?:[\s\-]?(?:category|categories|requirement|requirements))?\b",
+    r"(?:\bbreadth(?:[\s\-]?(?:categories|category|requirements|requirement))?\b"
+    r"|\bbr(?=[\s=:#1-5]))",
     re.IGNORECASE,
 )
-_BREADTH_NUMBER_RE = re.compile(r"\b([1-5])\b")
+_BREADTH_VALUES = {word: number for number, word in enumerate(
+    ("one", "two", "three", "four", "five"), start=1
+)}
+_BREADTH_VALUES.update({str(number): number for number in BREADTH_CATEGORIES})
+_BREADTH_NUMBER_PATTERN = (
+    r"(?:[1-5]|one|two|three|four|five)"
+    r"(?!\w|\.\d|[\s-]*(?:years?|levels?|credits?|fces?|semesters?)\b)"
+)
+_BREADTH_LIST_PATTERN = (
+    rf"{_BREADTH_NUMBER_PATTERN}"
+    rf"(?:\s*(?:,\s*(?:and\s+)?|and\s+|[&/]\s*){_BREADTH_NUMBER_PATTERN})*"
+)
+_BREADTH_REQUEST_PATTERNS = (
+    re.compile(
+        rf"{_BREADTH_KEYWORD_RE.pattern}\s*[:=#-]?\s*(?P<numbers>{_BREADTH_LIST_PATTERN})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\bcategor(?:y|ies)\s+(?P<numbers>{_BREADTH_LIST_PATTERN})\s+breadth\b",
+        re.IGNORECASE,
+    ),
+)
+
+# Keep just the distinctive opening words of the canonical category names.
+# Full-name matching would miss natural requests such as "Living Things".
+_BREADTH_NAME_WORD_COUNTS = {1: 3, 2: 2, 3: 1, 4: 2, 5: 3}
+_BREADTH_NAME_PATTERNS = {
+    number: re.compile(
+        r"\b" + r"[\s,]+".join(
+            re.findall(r"\w+", name.lower().removeprefix("the "))[:_BREADTH_NAME_WORD_COUNTS[number]]
+        ) + r"\b", re.IGNORECASE
+    )
+    for number, name in BREADTH_CATEGORIES.items()
+}
+_BREADTH_INTENT_RE = re.compile(
+    r"(?P<completed>\b(?:done|completed|finished|already\s+(?:have|took))\b)"
+    r"|\b(?:need|want|recommend|looking\s+for)\b",
+    re.IGNORECASE,
+)
 _BREADTH_TRAILING_NUM_RE = re.compile(r"\((\d)\)\s*$")
 
 
 def _detect_breadth_categories(text: str) -> set[int] | None:
-    """
-    Looks for phrases like "breadth 2" or "breadth category 2 and 4" and
-    pulls out the numbers mentioned, only scanning text right after the word
-    "breadth" so unrelated numbers elsewhere don't get picked up.
+    """Return requested or remaining breadth categories, or None without a category signal."""
+    mentions: list[tuple[int, set[int]]] = []
+    for pattern in _BREADTH_REQUEST_PATTERNS:
+        for match in pattern.finditer(text):
+            values = re.findall(r"\w+", match.group("numbers").lower())
+            numbers = {_BREADTH_VALUES[value] for value in values if value in _BREADTH_VALUES}
+            mentions.append((match.start(), numbers))
+    for number, pattern in _BREADTH_NAME_PATTERNS.items():
+        mentions.extend((match.start(), {number}) for match in pattern.finditer(text))
 
-    Returns a set instead of one number since students often ask about 2+ categories at once.
-    """
-    match = _BREADTH_KEYWORD_RE.search(text)
-    if not match:
-        return None
-    tail = text[match.end():match.end() + 40]  # numbers stated right after the keyword, not anywhere in the message
-    numbers = {int(n) for n in _BREADTH_NUMBER_RE.findall(tail)}
-    return numbers or None
+    requested: set[int] = set()
+    completed: set[int] = set()
+    for start, numbers in mentions:
+        # Scope completion to the current sentence and latest intent word.
+        # Otherwise "done breadth 1; I need breadth 2" would invert both requests.
+        context = re.split(r"[.!?;]", text[:start])[-1]
+        intents = list(_BREADTH_INTENT_RE.finditer(context))
+        intent = intents[-1] if intents else None
+        is_completed = intent is not None and intent.group("completed") is not None
+        if is_completed and re.search(
+            r"(?:\bnot|\bnever|\b\w+n't)\s*$", context[:intent.start()], re.IGNORECASE
+        ):
+            is_completed = False
+        (completed if is_completed else requested).update(numbers)
+
+    if requested:
+        return requested - completed
+    if completed:
+        return set(BREADTH_CATEGORIES) - completed
+    return None
 
 
 def _get_breadth_numbers(course: "Course") -> set[int]:
@@ -1073,7 +1131,39 @@ def _parse_option(text: str) -> list[str]:
         return [code for option in nested for code in option]
     return _COURSE_CODE_RE.findall(text)
 
-def search_by_message(message: str, course_list: list["Course"], top_n: int = 5) -> list[tuple["Course", float]]:
+def _keyword_rank(
+    message: str, pool: list["Course"], top_n: int
+) -> list[tuple["Course", float]]:
+    """
+    Rank a pre-filtered pool without embeddings, for when Voyage is unavailable.
+
+    Topic keyword overlap comes first; ties go to courses without prerequisites,
+    then lower year levels, so "breadth 2 courses" surfaces accessible options.
+    Only used on filtered pools — over the whole catalog keyword overlap alone
+    is too weak a signal, so callers still treat that case as "no results".
+    """
+    interests = _extract_interests_from_text(message)
+
+    def _sort_key(course: "Course") -> tuple:
+        has_prereqs = bool(course.get_prerequisites())
+        level = _get_course_year(course.get_course_code()) or 9
+        return (-_interest_score(course, interests), has_prereqs, level, course.get_course_code())
+
+    ranked = sorted(pool, key=_sort_key)[:top_n]
+    # Scale the 0–10 interest score into the 0–1 range cosine scores live in,
+    # so callers that log or compare scores see a consistent shape.
+    return [(course, _interest_score(course, interests) / 10.0) for course in ranked]
+
+
+def search_by_message(
+    message: str,
+    course_list: list["Course"],
+    top_n: int = 5,
+    *,
+    detect_filters: bool = True,
+    year: int | None = None,
+    breadth_categories: set[int] | None = None,
+) -> list[tuple["Course", float]]:
     """
     Finds the most relevant courses for a free-text message.
 
@@ -1101,8 +1191,15 @@ def search_by_message(message: str, course_list: list["Course"], top_n: int = 5)
     if remaining > 0:
         # Detect year and breadth on the raw message before any stripping
         # runs, since stripping would remove the exact phrases these look for.
-        year = _detect_year_level(message)
-        breadth_categories = _detect_breadth_categories(message)
+        # detect_filters=False lets query_guard pass filters it already checked,
+        # so the guard and the search can never disagree about what was asked.
+        if detect_filters:
+            year = _detect_year_level(message)
+            breadth_categories = _detect_breadth_categories(message)
+        # An empty set means "every category is done" — that's no filter at all,
+        # not a filter that matches nothing (which would silently return zero courses).
+        if not breadth_categories:
+            breadth_categories = None
 
         # Combine filters with AND across types (a course must satisfy every
         # filter that's active) — but multiple breadth numbers combine with
@@ -1141,13 +1238,26 @@ def search_by_message(message: str, course_list: list["Course"], top_n: int = 5)
         # O(1) code → Course lookup to resolve codes returned by semantic_search()
         code_to_course = {c.get_course_code(): c for c in course_list}
         candidates: list[tuple["Course", float]] = []
-        for code, score in semantic_search(
-            semantic_query,
-            top_n=fetch_n,
-            allowed_codes=allowed_codes,
-        ):
-            if code not in code_hit_codes and code in code_to_course:
-                candidates.append((code_to_course[code], score))
+        try:
+            for code, score in semantic_search(
+                semantic_query,
+                top_n=fetch_n,
+                allowed_codes=allowed_codes,
+            ):
+                if code not in code_hit_codes and code in code_to_course:
+                    candidates.append((code_to_course[code], score))
+        except (voyageai.error.VoyageError, FileNotFoundError):
+            # Voyage down / bad key, or the embedding index isn't built. A breadth
+            # or year filter is answerable from local data alone, so rank that pool
+            # by keywords instead of dropping it. Unfiltered queries re-raise:
+            # keyword overlap across all 3000+ courses is too noisy to trust.
+            if allowed_codes is None:
+                raise
+            pool = [
+                code_to_course[code] for code in allowed_codes
+                if code in code_to_course and code not in code_hit_codes
+            ]
+            candidates = _keyword_rank(message, pool, fetch_n)
 
         if difficulty_bias is not None:
             # Blend similarity and difficulty (70/30) instead of sorting by
