@@ -1,6 +1,7 @@
 # ok this is where we will define our scoring system
 import json
 import re
+from collections.abc import Collection
 from pathlib import Path
 
 import voyageai
@@ -29,6 +30,9 @@ class Course:
         reviews: list[str] | None = None,
         breadth: list[str] | None = None,
         sessions: list[str] | None = None,
+        exclusions: str | None = None,
+        recommended_preparation: str | None = None,
+        section_code: str = "",
     ) -> None:
         self._code = code
         self._name = name
@@ -48,6 +52,18 @@ class Course:
         # for RAG context we want the real breadth categories, unmangled.
         self._breadth = breadth if breadth is not None else []
         self._sessions = sessions if sessions is not None else []
+        # Raw exclusion text. The query guard reads it to find which current
+        # courses replaced a retired code, since the calendar lists the old
+        # code as an exclusion of its successor (MAT148H1 excludes MAT137Y1).
+        self._exclusions = exclusions if exclusions is not None else ""
+        # Suggested background (e.g. "MCV4U"), NOT a prerequisite. Stored apart
+        # from _prerequisites so the formatter can label it "not required"
+        # instead of letting Claude mistake it for a gate.
+        self._recommended_preparation = recommended_preparation if recommended_preparation is not None else ""
+        # Timetable section code: "Y" means one section running Fall through
+        # Winter. Sessions alone can't tell an H course spread over both terms
+        # from one offered twice, so this is the only signal. Blank = unknown.
+        self._section_code = section_code or ""
 
     def get_course_code(self) -> str:
         return self._code
@@ -55,10 +71,14 @@ class Course:
         return self._name
     def get_description(self) -> str:
         return self.description
-    def get_prerequisites(self) -> list[str]:
+    def get_prerequisites(self) -> str:
         return self._prerequisites
-    def get_corequisites(self) -> list[str]:
+    def get_corequisites(self) -> str:
         return self._corequisites
+    def get_recommended_preparation(self) -> str:
+        return self._recommended_preparation
+    def get_exclusions(self) -> str:
+        return self._exclusions
     def get_credits(self) -> float:
         return self._credits
     def get_breadth(self) -> list[str]:
@@ -85,6 +105,28 @@ class Course:
             if term and term not in terms:
                 terms.append(term)
         return terms
+    def get_terms_label(self) -> str:
+        # One phrase for the advisor that says how the course actually runs.
+        # get_terms_offered() gives "Fall, Winter" for both a Y course (one
+        # course spanning Sept–Apr) and an H course run twice; those mean very
+        # different things to a student, so the H/Y letter in the code decides.
+        terms = self.get_terms_offered()
+        if not terms:
+            return "not listed"
+        is_full_course = _course_length(self._code) == "Y"
+        if is_full_course and "Fall" in terms and "Winter" in terms:
+            return "full year (Sept–Apr)"
+        if len(terms) == 1:
+            # 4 Y courses in the data run in a single term: a full course packed
+            # into one term is unusual enough to say out loud.
+            suffix = " (full course packed into one term)" if is_full_course else ""
+            return f"{terms[0]} only{suffix}"
+        if terms == ["Fall", "Winter"]:
+            if self._section_code == "Y":
+                # ETH401H1-style: a half credit that meets all year long.
+                return "runs across Fall and Winter (one half-course spread over both terms)"
+            return "offered in Fall and again in Winter"
+        return " and ".join(terms)
     def is_eligible(self, completed: list[str]) -> bool:
         # A course is eligible only if EVERY top-level clause is satisfied
         # (AND), and a clause is satisfied if ANY ONE of its options is fully
@@ -114,6 +156,16 @@ class AcademicHistory:  # this is here once we can link the history to get cours
         return self._courses
     def add_course(self, course: Course) -> None:
         self._courses.append(course)
+
+def _course_length(code: str) -> str:
+    """
+    Return "H" (half course) or "Y" (full course) from a code like "PHL100Y1",
+    or "" when the code doesn't follow the usual shape. Read from the code
+    rather than credit_value, since the letter is what the calendar defines.
+    """
+    match = re.match(r"^[A-Z]{3}\d{3}([HY])", code or "")
+    return match.group(1) if match else ""
+
 
 # Weightings
 INTEREST_WEIGHT   = 0.35
@@ -198,6 +250,12 @@ for c in data:
         # the chat RAG context can present the real breadth categories + terms.
         breadth=c.get('breadth_requirements', []),
         sessions=c.get('sessions', []),
+        exclusions=c.get('exclusions') or "",
+        recommended_preparation=c.get('recommended_preparation') or "",
+        # Only the 12 H courses that run across both terms carry this field
+        # (recovered from the old section-code-based credit_value, see
+        # data_pulling.py); everyone else defaults to "" (unknown).
+        section_code=c.get('section_code') or "",
     ))
 
 def _interest_score(course: "Course", interests: list[str]) -> float:
@@ -732,26 +790,33 @@ def _expand_query(text: str) -> str:
 # so we can restrict semantic search to the relevant year pool before embedding.
 
 # Each tuple is (regex_pattern, year_integer). Patterns use word boundaries and
-# optional hyphen/space between the ordinal and "year" to catch "first-year",
-# "first year", and "1st year" variants. re.IGNORECASE is applied at call time.
-_YEAR_PATTERNS: list[tuple[str, int]] = [
-    (r"\bfirst[\s\-]?year\b",  1),
-    (r"\b1st[\s\-]?year\b",    1),
-    (r"\byear[\s\-]?1\b",      1),
-    # "introductory" is treated as year-1 because all intro-level courses at UofT
-    # are coded 1xx. This is a soft heuristic — if it causes false positives for
-    # upper-year intro topics, add a subject-qualifier guard here.
-    (r"\bintroductory\b",      1),
-    (r"\bsecond[\s\-]?year\b", 2),
-    (r"\b2nd[\s\-]?year\b",    2),
-    (r"\byear[\s\-]?2\b",      2),
-    (r"\bthird[\s\-]?year\b",  3),
-    (r"\b3rd[\s\-]?year\b",    3),
-    (r"\byear[\s\-]?3\b",      3),
-    (r"\bfourth[\s\-]?year\b", 4),
-    (r"\b4th[\s\-]?year\b",    4),
-    (r"\byear[\s\-]?4\b",      4),
-]
+# optional hyphen/space between the ordinal and "year"/"yr" to catch "first-year",
+# "first yr", "1st year" and "200-level" variants. re.IGNORECASE is applied at call time.
+_YEAR_ORDINALS = {1: ("first", "1st"), 2: ("second", "2nd"), 3: ("third", "3rd"), 4: ("fourth", "4th")}
+_YEAR_PATTERNS: list[tuple[str, int]] = []
+for _year, (_word, _short) in _YEAR_ORDINALS.items():
+    _YEAR_PATTERNS += [
+        (rf"\b(?:{_word}|{_short})[\s\-]?(?:year|yr)s?\b", _year),
+        (rf"\b(?:year|yr)[\s\-]?{_year}\b", _year),
+        # "200 level", "200-level", "300s level", "CSC300-level" — course-number
+        # talk maps straight onto the year digit, so it's the clearest signal.
+        (rf"(?<![\d.]){_year}00s?[\s\-]?(?:level|lvl)s?\b", _year),
+    ]
+# "introductory" is treated as year-1 because all intro-level courses at UofT
+# are coded 1xx. This is a soft heuristic — if it causes false positives for
+# upper-year intro topics, add a subject-qualifier guard here.
+_YEAR_PATTERNS.append((r"\bintroductory\b", 1))
+
+# Phrases that describe the student rather than the courses they want:
+# "I'm in second year", "done with first year", "as a third-year student".
+# A year right after one of these is skipped, so "I'm done with first year,
+# need breadth 3" doesn't narrow the search to 100-level courses.
+_OWN_YEAR_PREFIX_RE = re.compile(
+    r"(?:\b(?:i['\u2019]?m|i\s+am)\s+(?:currently\s+|now\s+|still\s+|just\s+)?(?:in\s+|a\s+|an\s+)"
+    r"|\b(?:done\s+with|finished(?:\s+with)?|completed|after|since|through|as\s+a|currently\s+in|was\s+in)\s+)"
+    r"(?:my\s+|the\s+)?$",
+    re.IGNORECASE,
+)
 
 
 def _detect_year_level(text: str) -> int | None:
@@ -765,15 +830,17 @@ def _detect_year_level(text: str) -> int | None:
         raw message is still the safer policy: if _STOP_WORDS ever grows to
         include those words, detection would silently break if we ran it post-strip.
 
-    WHY first-match wins:
-        Users almost never state contradictory years ("first year third year") in
-        a single query. First-match is deterministic, predictable, and easy to
-        debug — majority-vote would add complexity with no real benefit here.
+    WHY the earliest course-level phrase wins, skipping the student's own year:
+        "I'm in first year, any 200-level courses?" must filter to year 2. Phrases
+        about the student are skipped rather than trusted, because a wrong filter
+        hides valid courses while a missing one only widens the search.
     """
+    matches: list[tuple[int, int]] = []
     for pattern, year in _YEAR_PATTERNS:
-        if re.search(pattern, text, re.IGNORECASE):
-            return year
-    return None
+        for match in re.finditer(pattern, text, re.IGNORECASE):
+            if not _OWN_YEAR_PREFIX_RE.search(text[:match.start()]):
+                matches.append((match.start(), year))
+    return min(matches)[1] if matches else None
 
 
 def _get_course_year(code: str) -> int | None:
@@ -854,13 +921,40 @@ BREADTH_CATEGORIES: dict[int, str] = {
     5: "The Physical and Mathematical Universes",
 }
 
-# Match explicit breadth labels, including the common BR shorthand.
+# "B3" shorthand: a capital B right before a lone digit 1-5. Only the "B" is
+# consumed, so the digit is still read by the number list below. The capital
+# letter and the (?!\w) rule skip "b3", "B2B" and course codes like BIO130H1.
+# Language words on either side are rejected because "French B2" is a CEFR
+# language level, not breadth. Python only allows fixed-width lookbehinds,
+# hence one small lookbehind per word instead of a single alternation.
+_LANGUAGE_LEVEL_WORDS = (
+    "french", "spanish", "german", "italian", "english", "portuguese", "russian",
+    "arabic", "chinese", "mandarin", "japanese", "korean", "cefr", "delf", "dele", "level",
+)
+_B_DIGIT_LABEL = (
+    "".join(rf"(?<!{word} )" for word in _LANGUAGE_LEVEL_WORDS)
+    + r"(?-i:\bB)(?=[\s\-]?[1-5](?!\w))"
+    + rf"(?![\s\-]?[1-5][\s\-]*(?:{'|'.join(_LANGUAGE_LEVEL_WORDS)})\b)"
+)
+
+# Match explicit breadth labels: "breadth", the common BR shorthand, and B3.
 # Requiring a label keeps unrelated numbers out of the category filter.
 _BREADTH_KEYWORD_RE = re.compile(
     r"(?:\bbreadth(?:[\s\-]?(?:categories|category|requirements|requirement))?\b"
-    r"|\bbr(?=[\s=:#1-5]))",
+    r"|\bbr(?=[\s=:#1-5])"
+    rf"|{_B_DIGIT_LABEL})",
     re.IGNORECASE,
 )
+
+
+def mentions_breadth_label(text: str) -> bool:
+    """
+    True when the text uses a breadth label ("breadth", "BR3", "B3").
+
+    Shared with query_rewriter's gate so scoring, the guard and the rewriter
+    all agree on what counts as breadth talk; separate regexes drifted before.
+    """
+    return _BREADTH_KEYWORD_RE.search(text) is not None
 _BREADTH_VALUES = {word: number for number, word in enumerate(
     ("one", "two", "three", "four", "five"), start=1
 )}
@@ -869,9 +963,16 @@ _BREADTH_NUMBER_PATTERN = (
     r"(?:[1-5]|one|two|three|four|five)"
     r"(?!\w|\.\d|[\s-]*(?:years?|levels?|credits?|fces?|semesters?)\b)"
 )
+# Separators inside one breadth mention: lists ("1, 3 and 5", "2 or 3", "BR1 &
+# BR3") and ranges ("1-3", "BR1-BR3", "1 to 3"). A repeated "BR"/"breadth"
+# label is allowed after each one, so "BR1 and BR3" stays a single mention.
+_BREADTH_SEPARATOR_PATTERN = (
+    r"\s*(?:,\s*(?:and\s+|or\s+)?|and\s+|or\s+|[&/+]\s*|(?:-|–|to\s+|through\s+|thru\s+)\s*)"
+    rf"(?:(?:\bbr|\bbreadth|{_B_DIGIT_LABEL})\s*[:=#-]?\s*)?"
+)
 _BREADTH_LIST_PATTERN = (
     rf"{_BREADTH_NUMBER_PATTERN}"
-    rf"(?:\s*(?:,\s*(?:and\s+)?|and\s+|[&/]\s*){_BREADTH_NUMBER_PATTERN})*"
+    rf"(?:{_BREADTH_SEPARATOR_PATTERN}{_BREADTH_NUMBER_PATTERN})*"
 )
 _BREADTH_REQUEST_PATTERNS = (
     re.compile(
@@ -883,57 +984,194 @@ _BREADTH_REQUEST_PATTERNS = (
         re.IGNORECASE,
     ),
 )
+# Tokens inside a matched number list: the numbers themselves plus range markers.
+_BREADTH_LIST_TOKEN_RE = re.compile(
+    r"\b(?:one|two|three|four|five)\b|[1-5]|(?P<range>-|–|\bto\b|\bthrough\b|\bthru\b)",
+    re.IGNORECASE,
+)
 
 # Keep just the distinctive opening words of the canonical category names.
 # Full-name matching would miss natural requests such as "Living Things".
-_BREADTH_NAME_WORD_COUNTS = {1: 3, 2: 2, 3: 1, 4: 2, 5: 3}
+# BR3 is the exception: its one distinctive word, "society", is everyday
+# English, so it gets its own context-gated pattern below instead.
+_BREADTH_NAME_WORD_COUNTS = {1: 3, 2: 2, 4: 2, 5: 3}
 _BREADTH_NAME_PATTERNS = {
     number: re.compile(
         r"\b" + r"[\s,]+".join(
-            re.findall(r"\w+", name.lower().removeprefix("the "))[:_BREADTH_NAME_WORD_COUNTS[number]]
+            re.findall(r"\w+", BREADTH_CATEGORIES[number].lower().removeprefix("the "))[:word_count]
         ) + r"\b", re.IGNORECASE
     )
-    for number, name in BREADTH_CATEGORIES.items()
+    for number, word_count in _BREADTH_NAME_WORD_COUNTS.items()
 }
+_BREADTH_NAME_PATTERNS[3] = re.compile(r"\bsociety\s+and\s+(?:its\s+)?institutions\b", re.IGNORECASE)
+# A bare "society" only means BR3 next to breadth wording ("a society breadth
+# course"); otherwise "I want to help society" would force a BR3-only filter.
+_BARE_SOCIETY_RE = re.compile(r"\bsociety\b", re.IGNORECASE)
+_BREADTH_CONTEXT_RE = re.compile(
+    rf"\bbreadth|\bbr\s*[1-5]?\b|\bcategor(?:y|ies)\b|{_B_DIGIT_LABEL}", re.IGNORECASE
+)
+_BREADTH_CONTEXT_WINDOW = 30  # chars either side of "society"
+
+# The latest intent word before a mention decides what the student means by it.
+# "completed" = already have it; "excluded" = explicitly not wanted; the rest
+# are request words. "did" skips question forms ("did you say BR2 ...").
 _BREADTH_INTENT_RE = re.compile(
-    r"(?P<completed>\b(?:done|completed|finished|already\s+(?:have|took))\b)"
-    r"|\b(?:need|want|recommend|looking\s+for)\b",
+    r"(?P<completed>\b(?:done|did(?!\s+(?:you|u|it|that|this|they|he|she|we|i)\b)|took|taken"
+    r"|completed|finished|satisfied|fulfilled|met|covered|cleared"
+    r"|already\s+(?:have|got|did|took))\b)"
+    r"|(?P<excluded>\b(?:except|excluding|besides|other\s+than|apart\s+from|aside\s+from"
+    r"|but\s+not|not\s+including|without)\b)"
+    r"|\b(?:need|needs|want|wants|recommend|suggest|looking\s+for|searching\s+for|interested\s+in"
+    r"|missing|left|remaining|any|show|find|list|give)\b",
     re.IGNORECASE,
+)
+# "haven't done", "don't need", "no longer need" flip whatever intent follows.
+_BREADTH_NEGATION_RE = re.compile(
+    r"(?:\bnot|\bnever|\bno\s+longer|\b\w+n['\u2019]t|\b(?:dont|didnt|havent|hasnt|doesnt))"
+    r"\s+(?:yet\s+|really\s+|even\s+|actually\s+|still\s+)?$",
+    re.IGNORECASE,
+)
+# Completion stated after the mention: "BR1-BR3 done", "I have BR1 already".
+_BREADTH_POST_COMPLETED_RE = re.compile(
+    r"^\s*(?:(?:courses?|requirements?|credits?|categor(?:y|ies))\s+)?"
+    r"(?:(?:is|are|was|were|have\s+been|has\s+been|been|all|both)\s+)*"
+    r"(?:already|done|completed|finished|satisfied|fulfilled|met|covered|taken|out\s+of\s+the\s+way)\b",
+    re.IGNORECASE,
+)
+# "what's left?" / "which do I still need?" with no request word on a mention
+# means the mentioned categories are the finished ones ("I have BR1 and BR3, what's left?").
+_BREADTH_REMAINING_CUE_RE = re.compile(
+    r"\bwhat(?:['\u2019]s|\s+is|\s+are)?\s+(?:else\s+)?(?:left|remaining|missing)\b"
+    r"|\b(?:what|which)\b[^.?!;]{0,40}\b(?:do|should|would)\s+i\s+still\s+need\b"
+    r"|\bwhat\s+else\b|\bremaining\s+(?:ones|categories|breadths?|requirements?)\b"
+    r"|\bthe\s+(?:rest|others|other\s+(?:ones|categories))\b|\bstill\s+(?:missing|left)\b",
+    re.IGNORECASE,
+)
+# Text between two mentions that just continues the same list.
+_BREADTH_GROUP_JOINER_RE = re.compile(
+    r"^[\s,&/+]*(?:(?:and|or|plus|as\s+well\s+as)\b(?:\s+also\b)?[\s,]*)?$", re.IGNORECASE
+)
+# Sentence ends, plus a comma that opens a new question (", what ...", ", any
+# ..."). Without the comma rule, "I have no prereqs done, what breadth 3 is
+# good?" let "done" (about prereqs) mark breadth 3 as already completed.
+_BREADTH_CLAUSE_SPLIT_RE = re.compile(
+    r"[.!?;\n]|,(?=\s*(?:what|which|how|any|can|could|should|would|is|are)\b)", re.IGNORECASE
 )
 _BREADTH_TRAILING_NUM_RE = re.compile(r"\((\d)\)\s*$")
 
 
-def _detect_breadth_categories(text: str) -> set[int] | None:
-    """Return requested or remaining breadth categories, or None without a category signal."""
-    mentions: list[tuple[int, set[int]]] = []
+def _parse_breadth_numbers(numbers_text: str) -> set[int]:
+    """Turn a matched list like "1-3 and 5" or "two or three" into {1, 2, 3, 5}."""
+    numbers: set[int] = set()
+    previous: int | None = None
+    pending_range = False
+    for token in _BREADTH_LIST_TOKEN_RE.finditer(numbers_text):
+        if token.group("range"):
+            pending_range = previous is not None
+            continue
+        value = _BREADTH_VALUES[token.group(0).lower()]
+        if pending_range and previous is not None:
+            # Accept a reversed range ("3-1") too; students don't always order them.
+            low, high = sorted((previous, value))
+            numbers.update(range(low, high + 1))
+        numbers.add(value)
+        previous, pending_range = value, False
+    return numbers
+
+
+def _find_breadth_mentions(text: str) -> list[tuple[int, int, set[int]]]:
+    """Every (start, end, categories) breadth mention in the text, sorted by position."""
+    mentions: list[tuple[int, int, set[int]]] = []
     for pattern in _BREADTH_REQUEST_PATTERNS:
         for match in pattern.finditer(text):
-            values = re.findall(r"\w+", match.group("numbers").lower())
-            numbers = {_BREADTH_VALUES[value] for value in values if value in _BREADTH_VALUES}
-            mentions.append((match.start(), numbers))
+            numbers = _parse_breadth_numbers(match.group("numbers"))
+            if numbers:
+                mentions.append((match.start(), match.end(), numbers))
     for number, pattern in _BREADTH_NAME_PATTERNS.items():
-        mentions.extend((match.start(), {number}) for match in pattern.finditer(text))
+        mentions.extend((match.start(), match.end(), {number}) for match in pattern.finditer(text))
+    named_br3 = [(start, end) for start, end, numbers in mentions if numbers == {3}]
+    for match in _BARE_SOCIETY_RE.finditer(text):
+        if any(start <= match.start() < end for start, end in named_br3):
+            continue  # already counted as part of "Society and its Institutions"
+        window = text[max(0, match.start() - _BREADTH_CONTEXT_WINDOW):match.end() + _BREADTH_CONTEXT_WINDOW]
+        if _BREADTH_CONTEXT_RE.search(window):
+            mentions.append((match.start(), match.end(), {3}))
+    return sorted(mentions, key=lambda mention: mention[0])
+
+
+def _group_breadth_mentions(
+    text: str, mentions: list[tuple[int, int, set[int]]]
+) -> list[tuple[int, int, set[int]]]:
+    """
+    Merge mentions joined only by "and"/"or"/commas into one group, so a single
+    intent covers the whole list: in "I took BR1 and Living Things" both are done.
+    """
+    groups: list[tuple[int, int, set[int]]] = []
+    for start, end, numbers in mentions:
+        if groups and _BREADTH_GROUP_JOINER_RE.match(text[groups[-1][1]:start]):
+            group_start, _, group_numbers = groups[-1]
+            groups[-1] = (group_start, end, group_numbers | numbers)
+        else:
+            groups.append((start, end, set(numbers)))
+    return groups
+
+
+def _classify_breadth_group(scope: str, after: str) -> str:
+    """
+    Decide whether one group of categories is "requested", "completed" or "neutral".
+
+    scope is the text since the previous group (or clause start), so an intent
+    word only governs the mentions that follow it, not ones earlier in the
+    sentence. after is the text up to the next group, for completion stated
+    afterwards ("BR1-BR3 done"), which wins because it's attached directly.
+    """
+    if _BREADTH_POST_COMPLETED_RE.match(after):
+        return "completed"
+    intents = list(_BREADTH_INTENT_RE.finditer(scope))
+    if not intents:
+        return "neutral"
+    intent = intents[-1]
+    status = "completed" if (intent.group("completed") or intent.group("excluded")) else "requested"
+    if _BREADTH_NEGATION_RE.search(scope[:intent.start()]):
+        # "haven't done BR2" is a request; "don't need BR4" is an exclusion.
+        status = "requested" if status == "completed" else "completed"
+    return status
+
+
+def _detect_breadth_categories(text: str) -> set[int] | None:
+    """
+    Return requested or remaining breadth categories, or None without a category signal.
+
+    Categories the student has finished or excluded are subtracted; with no
+    explicit request, the answer is everything else ("I took BR1 and BR3, what's
+    left?" -> {2, 4, 5}). An empty set means every category is done.
+    """
+    groups = _group_breadth_mentions(text, _find_breadth_mentions(text))
+    if not groups:
+        return None
+    has_remaining_cue = _BREADTH_REMAINING_CUE_RE.search(text) is not None
 
     requested: set[int] = set()
     completed: set[int] = set()
-    for start, numbers in mentions:
-        # Scope completion to the current sentence and latest intent word.
-        # Otherwise "done breadth 1; I need breadth 2" would invert both requests.
-        context = re.split(r"[.!?;]", text[:start])[-1]
-        intents = list(_BREADTH_INTENT_RE.finditer(context))
-        intent = intents[-1] if intents else None
-        is_completed = intent is not None and intent.group("completed") is not None
-        if is_completed and re.search(
-            r"(?:\bnot|\bnever|\b\w+n't)\s*$", context[:intent.start()], re.IGNORECASE
-        ):
-            is_completed = False
-        (completed if is_completed else requested).update(numbers)
+    for index, (start, end, numbers) in enumerate(groups):
+        # Scope intent to the current clause, so "done breadth 1; I need
+        # breadth 2" doesn't let "done" leak into the second request.
+        clause_start = max((m.end() for m in _BREADTH_CLAUSE_SPLIT_RE.finditer(text, 0, start)), default=0)
+        previous_end = groups[index - 1][1] if index else 0
+        scope = text[max(clause_start, previous_end):start]
+        next_start = groups[index + 1][0] if index + 1 < len(groups) else len(text)
+        after = _BREADTH_CLAUSE_SPLIT_RE.split(text[end:next_start], maxsplit=1)[0]
+
+        status = _classify_breadth_group(scope, after)
+        if status == "neutral":
+            # No intent word at all: a plain request, unless the message asks
+            # what's left, in which case the named categories are the done ones.
+            status = "completed" if has_remaining_cue else "requested"
+        (completed if status == "completed" else requested).update(numbers)
 
     if requested:
         return requested - completed
-    if completed:
-        return set(BREADTH_CATEGORIES) - completed
-    return None
+    return set(BREADTH_CATEGORIES) - completed
 
 
 def _get_breadth_numbers(course: "Course") -> set[int]:
@@ -971,6 +1209,98 @@ def _strip_breadth_phrases(text: str) -> str:
     bare number safely (without also eating nearby words) isn't worth the risk.
     """
     return re.sub(r"\s+", " ", _BREADTH_KEYWORD_RE.sub("", text)).strip()
+
+
+# ── "No prerequisites" detection and filtering ────────────────────────────
+# The calendar leaves the prerequisite line out entirely when a course has
+# none, so a blank field means "none", not "unknown". 846 courses qualify.
+_PREREQ_WORD = r"pre[\s\-]?req(?:uisite)?s?"
+_NO_PREREQ_RE = re.compile(
+    rf"\b(?:no|zero|without(?:\s+any)?)\s+{_PREREQ_WORD}\b"
+    rf"|\b{_PREREQ_WORD}[\s\-]free\b"
+    rf"|\b(?:do(?:es)?n['’]?t|do(?:es)?\s+not)\s+(?:have|need|require)\s+(?:any\s+)?{_PREREQ_WORD}\b",
+    re.IGNORECASE,
+)
+# Three checks decide whose prerequisites the phrase is about. They look only
+# at the words touching the phrase, so an "I" elsewhere ("what can I take
+# with no prereqs?") no longer blocks a real request.
+# 1. Completion wording right after it is the student's record: "no prereqs done".
+_STUDENT_STATE_AFTER_RE = re.compile(
+    r"^\s*(?:done|completed|finished|taken|yet|so\s+far)\b", re.IGNORECASE
+)
+# 2. A preposition or relative clause right before it makes it a course
+#    attribute: "with no prereqs", "that have no prereqs", "requiring no".
+#    ("without" is part of the phrase itself, so it never needs this check.)
+_COURSE_ATTRIBUTE_BEFORE_RE = re.compile(
+    r"\b(?:with|(?:that|which)\s+(?:has|have|had|need|needs|require|requires)"
+    r"|requiring|needing|having)\s*$",
+    re.IGNORECASE,
+)
+# 3. Possession wording right before it is the student's state: "I have no",
+#    "I've got no", "I don't have any" (the phrase then starts at "don't", so
+#    only "I" is left before it), or "my <a few words> no prereqs".
+_STUDENT_STATE_BEFORE_RE = re.compile(
+    r"(?:\b(?:i|we)\s+(?:(?:still|currently|really|literally|basically)\s+)?(?:have|had|got)"
+    r"|\b(?:i|we)['’]?ve(?:\s+got)?|\b(?:i|we)['’]?m\s+(?:at|with)"
+    r"|\bmy\b[^.?!,;]{0,25}|\b(?:i|we))\s*$",
+    re.IGNORECASE,
+)
+
+
+def _detect_no_prereqs(text: str, named_codes: Collection[str] = ()) -> bool:
+    """
+    True when the student asks for courses that have no prerequisites.
+
+    A message that names a course ("can I take CSC263 without prereqs?") is
+    a waiver question about that course, so callers pass the codes they found
+    and any code turns detection off. Otherwise each phrase is checked in the
+    order above; the after-check wins because "with no prereqs done" still
+    describes a transcript, and a wrong filter hides courses the student can take.
+    """
+    if named_codes:
+        return False
+    for match in _NO_PREREQ_RE.finditer(text):
+        before, after = text[:match.start()], text[match.end():]
+        if _STUDENT_STATE_AFTER_RE.match(after):
+            continue
+        if _COURSE_ATTRIBUTE_BEFORE_RE.search(before) or not _STUDENT_STATE_BEFORE_RE.search(before):
+            return True
+    return False
+
+
+def _strip_no_prereq_phrases(text: str) -> str:
+    """
+    Remove "no prerequisites" wording before embedding, like the breadth and
+    year strips: the filter already captured it, and the word "prerequisites"
+    left in the query pulls toward courses whose text talks about prereqs.
+    """
+    return re.sub(r"\s+", " ", _NO_PREREQ_RE.sub("", text)).strip()
+
+
+def _filter_no_prereqs(course_list: list["Course"]) -> list["Course"]:
+    """Keep courses whose prerequisite field is blank (= none, see above)."""
+    return [c for c in course_list if not c.get_prerequisites().strip()]
+
+
+# Term names a caller may pass, mapped to get_terms_offered()'s labels. UofT
+# writes the Winter term as "S" in course sections, so both letters are accepted.
+_TERM_ALIASES = {
+    "fall": "Fall", "f": "Fall",
+    "winter": "Winter", "w": "Winter", "s": "Winter", "spring": "Winter",
+    "summer": "Summer",
+}
+
+
+def _filter_by_term(course_list: list["Course"], term: str) -> list["Course"]:
+    """
+    Keep courses offered in the given term. Raises ValueError on an unknown
+    term, so a tool call with a bad argument fails loudly instead of quietly
+    returning nothing.
+    """
+    label = _TERM_ALIASES.get(term.strip().lower())
+    if label is None:
+        raise ValueError(f"Unknown term {term!r}; use Fall, Winter or Summer.")
+    return [c for c in course_list if label in c.get_terms_offered()]
 
 
 # ── Difficulty ("easy"/"hard") signal detection ───────────────────────────
@@ -1131,28 +1461,276 @@ def _parse_option(text: str) -> list[str]:
         return [code for option in nested for code in option]
     return _COURSE_CODE_RE.findall(text)
 
+# Course kinds the keyword fallback hides unless the student asks for them.
+# Without embeddings, ties are broken by "no prereqs, low level", which is
+# exactly where restricted bridging courses, first-year seminars and
+# independent-study shells sit, so they crowded out normal recommendations.
+_SPECIAL_COURSE_KINDS: tuple[tuple[re.Pattern, re.Pattern], ...] = (
+    # (how to recognise the course, what in the message means "I want these")
+    (re.compile(r"^ABP"), re.compile(r"\babp|\bbridging\b", re.IGNORECASE)),
+    (re.compile(r"^[A-Z]{3}19\d"), re.compile(r"\bseminars?\b|\b19\d\b|\b19x\b", re.IGNORECASE)),
+)
+_INDEPENDENT_STUDY_NAME_RE = re.compile(
+    r"research\s+opportunit|rsch\s+opportunity|\bindependent\s+(?:stud|research|reading|project)"
+    r"|\bindividual\s+(?:stud|research|reading|project)|\bsupervised\s+(?:stud|research|reading)"
+    r"|\bdirected\s+(?:stud|research|reading)|\bresearch\s+projects?\b|\bspecial\s+project"
+    r"|\bsenior\s+essay|\bthesis\b|^project\s+in\b|\bsummer\s+research|\bresearch\s+experience",
+    re.IGNORECASE,
+)
+_INDEPENDENT_STUDY_REQUEST_RE = re.compile(
+    r"\bresearch|\bindependent|\bthesis|\bproject|\brop\b|\bsupervis|\breading\s+course",
+    re.IGNORECASE,
+)
+
+# Words that appear in most course questions but say nothing about topic, so
+# they're dropped before keyword matching ("courses", "easy", "level"...).
+_KEYWORD_NOISE = frozenset({
+    "course", "courses", "class", "classes", "level", "levels", "year", "years", "yr",
+    "breadth", "category", "categories", "requirement", "requirements", "easy", "easier",
+    "hard", "harder", "good", "best", "fun", "interesting", "program", "programs",
+    "credit", "credits", "semester", "term", "fall", "winter", "summer", "prereq", "prereqs",
+    "prerequisite", "prerequisites", "major", "minor", "specialist", "student", "students",
+    "first", "second", "third", "fourth", "options", "option", "something", "stuff", "things",
+    "done", "took", "taken", "left", "remaining", "still", "already", "should", "next",
+})
+
+
+def _is_hidden_by_default(course: "Course", message: str) -> bool:
+    """True for course kinds the fallback skips unless the message asks for them."""
+    code = course.get_course_code()
+    for course_pattern, request_pattern in _SPECIAL_COURSE_KINDS:
+        if course_pattern.match(code) and not request_pattern.search(message):
+            return True
+    return bool(
+        _INDEPENDENT_STUDY_NAME_RE.search(course.get_name())
+        and not _INDEPENDENT_STUDY_REQUEST_RE.search(message)
+    )
+
+
+def _keyword_terms(message: str) -> list[str]:
+    """Known interest vocabulary plus the message's own content words (4+ letters)."""
+    terms = _extract_interests_from_text(message)
+    for token in _strip_filler(message).split():
+        if len(token) >= 4 and token.isalpha() and token not in _KEYWORD_NOISE and token not in terms:
+            terms.append(token)
+    return terms
+
+
 def _keyword_rank(
-    message: str, pool: list["Course"], top_n: int
+    message: str, pool: list["Course"], top_n: int, *, require_match: bool = False
 ) -> list[tuple["Course", float]]:
     """
-    Rank a pre-filtered pool without embeddings, for when Voyage is unavailable.
+    Rank a pool without embeddings, for when Voyage is unavailable.
 
     Topic keyword overlap comes first; ties go to courses without prerequisites,
-    then lower year levels, so "breadth 2 courses" surfaces accessible options.
-    Only used on filtered pools — over the whole catalog keyword overlap alone
-    is too weak a signal, so callers still treat that case as "no results".
+    then lower year levels, then lower difficulty, so "breadth 2 courses"
+    surfaces accessible options. require_match drops zero-overlap courses:
+    for an unfiltered query a zero score says nothing, so returning the
+    catalog's "easiest" courses would just be noise.
     """
-    interests = _extract_interests_from_text(message)
+    terms = _keyword_terms(message)
+    scored = [
+        (course, _interest_score(course, terms))
+        for course in pool
+        if not _is_hidden_by_default(course, message)
+    ]
+    if require_match:
+        scored = [(course, score) for course, score in scored if score > 0]
 
-    def _sort_key(course: "Course") -> tuple:
+    def _sort_key(entry: tuple["Course", float]) -> tuple:
+        course, score = entry
         has_prereqs = bool(course.get_prerequisites())
         level = _get_course_year(course.get_course_code()) or 9
-        return (-_interest_score(course, interests), has_prereqs, level, course.get_course_code())
+        return (-score, has_prereqs, level, course.difficulty, course.get_course_code())
 
-    ranked = sorted(pool, key=_sort_key)[:top_n]
+    ranked = sorted(scored, key=_sort_key)[:top_n]
     # Scale the 0–10 interest score into the 0–1 range cosine scores live in,
     # so callers that log or compare scores see a consistent shape.
-    return [(course, _interest_score(course, interests) / 10.0) for course in ranked]
+    return [(course, score / 10.0) for course, score in ranked]
+
+
+# Chat words that look like content to the stop-word list but say nothing
+# about a subject ("any good courses please?", "ideas?").
+_TOPIC_NOISE = _KEYWORD_NOISE | frozenset({
+    "im", "ive", "id", "ok", "okay", "hi", "hey", "thanks", "thank", "pls", "plz",
+    "anything", "ideas", "idea", "suggestions", "recommendations", "great", "nice",
+    "cool", "worth", "offered", "available", "elective", "electives", "university",
+})
+
+
+def _query_has_topic(query: str) -> bool:
+    """
+    True when the search text still names a subject after filter words are stripped.
+
+    Checked per word (any length of 2+, so "law" or "art" counts), unlike
+    _keyword_terms, which skips words under 4 letters because short ones
+    make poor substring matches. Digits never count: "3 course" is what
+    "a B3 course" leaves behind, and it is not a topic.
+    """
+    words = re.findall(r"[a-z]+", query.lower())
+    return any(
+        len(word) >= 2 and word not in _STOP_WORDS and word not in _TOPIC_NOISE
+        for word in words
+    )
+
+
+def _prereq_citation_counts(course_list: list["Course"]) -> dict[str, int]:
+    """
+    How many courses list each code in their prerequisites.
+
+    A rough "how foundational is this?" signal: ECO101H1 and SOC100H1 open
+    up dozens of later courses, while a niche college seminar opens none.
+    """
+    counts: dict[str, int] = {}
+    for course in course_list:
+        for code in {raw.upper() for raw in _COURSE_CODE_RE.findall(course.get_prerequisites())}:
+            counts[code] = counts.get(code, 0) + 1
+    return counts
+
+
+def _rank_without_topic(
+    pool: list["Course"],
+    course_list: list["Course"],
+    top_n: int,
+    difficulty_bias: str | None,
+) -> list[tuple["Course", float]]:
+    """
+    Order a filtered pool when the query names no subject, e.g. "a B3 course
+    with no prerequisites". An embedding of "3 course" ranks almost at random,
+    so a fixed order that favours accessible, foundational courses is better.
+
+    Sort keys, in order: lower year level; no prerequisites before some;
+    half-year (H) before full-year (Y); more courses citing it as a prerequisite
+    (the standard intro courses); lower difficulty + workload (higher if
+    the student asked for "hard"); then code, so the order is stable.
+    Scores are 0.0 since there is no similarity to report.
+    """
+    citations = _prereq_citation_counts(course_list)
+    effort_sign = -1 if difficulty_bias == "hard" else 1
+
+    def _sort_key(course: "Course") -> tuple:
+        code = course.get_course_code()
+        return (
+            _get_course_year(code) or 9,
+            bool(course.get_prerequisites().strip()),
+            code[6:7] == "Y",
+            -citations.get(code, 0),
+            effort_sign * (course.difficulty + course.workload),
+            code,
+        )
+
+    return [(course, 0.0) for course in sorted(pool, key=_sort_key)[:top_n]]
+
+
+def _hidden_codes(course_list: list["Course"], request_text: str) -> set[str]:
+    """
+    Codes of course kinds hidden unless asked for (see _is_hidden_by_default).
+
+    Kept as its own set, apart from the filter pool, because the fallback
+    treats "no filter" (None) differently from "filtered pool"; folding the
+    hidden courses into the pool would make every search look filtered.
+    """
+    return {c.get_course_code() for c in course_list if _is_hidden_by_default(c, request_text)}
+
+
+def search_courses(
+    query: str,
+    course_list: list["Course"],
+    top_n: int = 10,
+    *,
+    year: int | None = None,
+    breadth_categories: set[int] | None = None,
+    no_prereqs: bool = False,
+    term: str | None = None,
+    difficulty_bias: str | None = None,
+    exclude_codes: Collection[str] = (),
+    request_text: str | None = None,
+) -> list[tuple["Course", float]]:
+    """
+    Filter the catalog, then rank what's left by relevance to the query.
+
+    This is the reusable core: search_by_message calls it after reading
+    filters out of a chat message, and the advisor's search tool can call it
+    directly with filters it already has. query should be the cleaned search
+    text; request_text is the student's own wording, used to decide whether
+    they asked for normally hidden kinds (research shells, seminars).
+
+    Filters combine with AND (a course must pass every active one), but
+    several breadth numbers combine with OR. Filtering happens before the
+    embedding search, so a narrow correct match is never crowded out by an
+    off-topic course with a higher similarity score.
+    """
+    from embeddings import semantic_search  # local import avoids circular dependency at module load
+
+    request_text = request_text if request_text is not None else query
+    # An empty breadth set means "every category is done", which is no filter
+    # at all, not a filter that matches nothing.
+    if not breadth_categories:
+        breadth_categories = None
+
+    # None = no filter active. Only build a pool when some filter narrows it.
+    pool: list["Course"] | None = None
+    if year is not None:
+        pool = _filter_by_year(course_list, year)
+    if breadth_categories is not None:
+        pool = _filter_by_breadth(pool if pool is not None else course_list, breadth_categories)
+    if no_prereqs:
+        pool = _filter_no_prereqs(pool if pool is not None else course_list)
+    if term is not None:
+        pool = _filter_by_term(pool if pool is not None else course_list, term)
+    allowed_codes = {c.get_course_code() for c in pool} if pool is not None else None
+
+    # Courses the caller already shows (e.g. exact code hits) plus hidden kinds.
+    excluded_codes = set(exclude_codes) | _hidden_codes(course_list, request_text)
+
+    # A filtered pool with no topic to match: rank it in a fixed order and
+    # skip Voyage, which would only embed leftovers like "3 course". Without
+    # any filter we keep the embedding path, since a fixed order would return
+    # the same intro courses for every vague message ("any courses?").
+    if pool is not None and not _query_has_topic(query):
+        visible = [c for c in pool if c.get_course_code() not in excluded_codes]
+        return _rank_without_topic(visible, course_list, top_n, difficulty_bias)
+
+    # Fetch extra candidates when re-ranking by difficulty, so there's room to
+    # reorder; otherwise the re-rank could only shuffle the same few results.
+    fetch_n = top_n * 3 if difficulty_bias else top_n
+
+    code_to_course = {c.get_course_code(): c for c in course_list}
+    candidates: list[tuple["Course", float]] = []
+    try:
+        for code, score in semantic_search(
+            query,
+            top_n=fetch_n,
+            allowed_codes=allowed_codes,
+            excluded_codes=excluded_codes,
+        ):
+            if code in code_to_course:
+                candidates.append((code_to_course[code], score))
+    except (voyageai.error.VoyageError, FileNotFoundError):
+        # A Voyage outage/timeout, or the embedding index isn't built. Rank
+        # locally by keywords instead of dropping all context. A filtered
+        # pool is trustworthy even with zero keyword overlap; across the
+        # whole catalog only real keyword matches are kept (require_match).
+        source = pool if pool is not None else course_list
+        fallback_pool = [c for c in source if c.get_course_code() not in excluded_codes]
+        candidates = _keyword_rank(request_text, fallback_pool, fetch_n, require_match=pool is None)
+
+    if difficulty_bias is not None:
+        # Blend similarity and difficulty (70/30) instead of sorting by
+        # difficulty alone, so topic relevance still dominates the order.
+        # A pure difficulty sort could return the catalog's single easiest
+        # course even if it's a weak topical fit compared to the rest.
+        def _blended(entry: tuple["Course", float]) -> float:
+            course, sim = entry
+            norm_difficulty = (course.difficulty - DIFFICULTY_MIN) / (DIFFICULTY_MAX - DIFFICULTY_MIN)  # 0=easiest, 1=hardest
+            difficulty_component = (1 - norm_difficulty) if difficulty_bias == "easy" else norm_difficulty
+            return 0.7 * sim + 0.3 * difficulty_component
+
+        candidates.sort(key=_blended, reverse=True)
+
+    # Keep the original similarity score in the result — the blend above
+    # only decides ORDER, callers never see the blended value itself.
+    return candidates[:top_n]
 
 
 def search_by_message(
@@ -1163,117 +1741,62 @@ def search_by_message(
     detect_filters: bool = True,
     year: int | None = None,
     breadth_categories: set[int] | None = None,
+    no_prereqs: bool = False,
 ) -> list[tuple["Course", float]]:
     """
-    Finds the most relevant courses for a free-text message.
+    Finds the most relevant courses for a free-text chat message.
 
-    Pipeline: exact course-code matches win immediately; year and breadth are
-    detected in the raw message and combined into a filter (AND across year/
-    breadth, OR within multiple breadth numbers — see _filter_by_breadth);
-    filler words are stripped and the query is expanded with synonyms; then
-    semantic search runs over the filtered pool, re-ordered afterward if the
-    student asked for "easy" or "hard" courses.
+    Pipeline: exact course-code matches win immediately; year, breadth and
+    "no prerequisites" are read from the raw message; their wording is
+    stripped along with filler words and the query is expanded with
+    synonyms; then search_courses filters and ranks the rest, re-ordered if
+    the student asked for "easy" or "hard" courses.
 
-    Filtering happens before the embedding search so a narrow, correct match
-    never gets crowded out by an off-topic course with a higher similarity
-    score. Difficulty only re-ranks (never filters) since a hard cutoff could
-    zero out results when combined with an already-narrow breadth filter.
+    This function only turns a message into search_courses arguments, so the
+    chat path and the advisor's search tool share one filter/rank pipeline.
     """
-    from embeddings import semantic_search  # local import avoids circular dependency at module load
-
     # Step 1: exact course-code lookup — highest priority, no semantic needed
     code_hits = _find_courses_by_code(message, course_list)
     code_hit_codes = {c.get_course_code() for c, _ in code_hits}
 
     remaining = top_n - len(code_hits)
-    semantic_hits: list[tuple["Course", float]] = []
+    if remaining <= 0:
+        return code_hits
 
-    if remaining > 0:
-        # Detect year and breadth on the raw message before any stripping
-        # runs, since stripping would remove the exact phrases these look for.
-        # detect_filters=False lets query_guard pass filters it already checked,
-        # so the guard and the search can never disagree about what was asked.
-        if detect_filters:
-            year = _detect_year_level(message)
-            breadth_categories = _detect_breadth_categories(message)
-        # An empty set means "every category is done" — that's no filter at all,
-        # not a filter that matches nothing (which would silently return zero courses).
-        if not breadth_categories:
-            breadth_categories = None
+    # Detect filters on the raw message before any stripping runs, since
+    # stripping would remove the exact phrases these look for.
+    # detect_filters=False lets query_guard pass filters it already checked,
+    # so the guard and the search can never disagree about what was asked.
+    if detect_filters:
+        year = _detect_year_level(message)
+        breadth_categories = _detect_breadth_categories(message)
+        no_prereqs = _detect_no_prereqs(message, code_hit_codes)
+    if not breadth_categories:
+        breadth_categories = None
 
-        # Combine filters with AND across types (a course must satisfy every
-        # filter that's active) — but multiple breadth numbers combine with
-        # OR, since "breadth 2 and 4" means either one, not both at once.
-        allowed_codes: set[str] | None = None
-        if year is not None:
-            allowed_codes = {c.get_course_code() for c in _filter_by_year(course_list, year)}
-        if breadth_categories is not None:
-            breadth_codes = {c.get_course_code() for c in _filter_by_breadth(course_list, breadth_categories)}
-            allowed_codes = breadth_codes if allowed_codes is None else allowed_codes & breadth_codes
+    # Strip filter wording first, on the raw text: _strip_filler lowercases,
+    # and the "B3" label only matches a capital B.
+    semantic_query = message
+    if breadth_categories is not None:
+        semantic_query = _strip_breadth_phrases(semantic_query)
+    if no_prereqs:
+        semantic_query = _strip_no_prereq_phrases(semantic_query)
+    semantic_query = _strip_filler(semantic_query)
+    # Remove the year phrase now that it's captured as a filter — leaving
+    # it in would attract courses that just mention "first year" in text.
+    if year is not None:
+        semantic_query = _strip_year_phrases(semantic_query)
+    semantic_query = _expand_query(semantic_query)
 
-        # Step 3: strip conversational filler
-        semantic_query = _strip_filler(message)
-
-        # Remove the year phrase now that it's captured as a filter — leaving
-        # it in would attract courses that just mention "first year" in text.
-        if year is not None:
-            semantic_query = _strip_year_phrases(semantic_query)
-
-        # Same idea for the breadth keyword, now that it's captured as a filter.
-        if breadth_categories is not None:
-            semantic_query = _strip_breadth_phrases(semantic_query)
-
-        # Step 5: expand shorthand terms to include canonical synonyms
-        semantic_query = _expand_query(semantic_query)
-
-        # Step 6: semantic search with optional year/breadth mask, then
-        # optional difficulty re-ranking.
-        difficulty_bias = _detect_difficulty_bias(message)
-
-        # Fetch extra candidates when re-ranking by difficulty, so there's
-        # room to reorder — otherwise there'd be nothing left to sort, and
-        # the final list would still only reflect topically relevant results.
-        fetch_n = (remaining * 3 if difficulty_bias else remaining) + len(code_hits)
-
-        # O(1) code → Course lookup to resolve codes returned by semantic_search()
-        code_to_course = {c.get_course_code(): c for c in course_list}
-        candidates: list[tuple["Course", float]] = []
-        try:
-            for code, score in semantic_search(
-                semantic_query,
-                top_n=fetch_n,
-                allowed_codes=allowed_codes,
-            ):
-                if code not in code_hit_codes and code in code_to_course:
-                    candidates.append((code_to_course[code], score))
-        except (voyageai.error.VoyageError, FileNotFoundError):
-            # Voyage down / bad key, or the embedding index isn't built. A breadth
-            # or year filter is answerable from local data alone, so rank that pool
-            # by keywords instead of dropping it. Unfiltered queries re-raise:
-            # keyword overlap across all 3000+ courses is too noisy to trust.
-            if allowed_codes is None:
-                raise
-            pool = [
-                code_to_course[code] for code in allowed_codes
-                if code in code_to_course and code not in code_hit_codes
-            ]
-            candidates = _keyword_rank(message, pool, fetch_n)
-
-        if difficulty_bias is not None:
-            # Blend similarity and difficulty (70/30) instead of sorting by
-            # difficulty alone, so topic relevance still dominates the order.
-            # A pure difficulty sort could return the catalog's single easiest
-            # course even if it's a weak topical fit compared to the rest.
-            def _blended(entry: tuple["Course", float]) -> float:
-                course, sim = entry
-                norm_difficulty = (course.difficulty - DIFFICULTY_MIN) / (DIFFICULTY_MAX - DIFFICULTY_MIN)  # 0=easiest, 1=hardest
-                difficulty_component = (1 - norm_difficulty) if difficulty_bias == "easy" else norm_difficulty
-                return 0.7 * sim + 0.3 * difficulty_component
-
-            candidates.sort(key=_blended, reverse=True)
-
-        # Keep the original similarity score in the result — the blend above
-        # only decides ORDER, callers never see the blended value itself.
-        semantic_hits = candidates[:remaining]
-
+    semantic_hits = search_courses(
+        semantic_query,
+        course_list,
+        remaining,
+        year=year,
+        breadth_categories=breadth_categories,
+        no_prereqs=no_prereqs,
+        difficulty_bias=_detect_difficulty_bias(message),
+        exclude_codes=code_hit_codes,
+        request_text=message,
+    )
     return code_hits + semantic_hits

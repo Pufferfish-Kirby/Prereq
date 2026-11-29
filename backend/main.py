@@ -9,13 +9,19 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
-from pydantic import BaseModel, Field
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
 from fastapi.middleware.cors import CORSMiddleware
-from scoring import recommend_courses, explain, explain_structured, search_by_message, courses as course_catalog, BREADTH_CATEGORIES, _COURSE_CODE_RE
+from scoring import recommend_courses, explain, explain_structured, search_by_message, courses as course_catalog, BREADTH_CATEGORIES, _COURSE_CODE_RE, _find_courses_by_code, Course
 from chat_db import init_db, create_session, list_sessions, get_messages, save_exchange, session_belongs_to
 from reviews_db import init_reviews_db, save_review, get_reviews
 from program_data import search_programs_by_message, load_programs, Program
+from advisor_context import DATA_DICTIONARY, format_course_list, format_program
 from query_guard import CheckedQuery, QueryGuard
+import query_rewriter
+import advisor_tools
+from advisor_tools import AdvisorResult, CatalogData
 
 # Load ANTHROPIC_API_KEY from .env so we never hardcode secrets in source.
 load_dotenv()
@@ -114,7 +120,7 @@ _BREADTH_REFERENCE = "\n".join(f"  {n}. {name}" for n, name in sorted(BREADTH_CA
 # The advisor system prompt is injected on every request rather than stored
 # per-session because we're stateless for now. It gives Claude the context it
 # needs to answer as a UofT academic advisor instead of a generic assistant.
-ADVISOR_SYSTEM_PROMPT = """You are a friendly, knowledgeable academic advisor for the University of Toronto. \
+_BASE_ADVISOR_PROMPT = """You are a friendly, knowledgeable academic advisor for the University of Toronto. \
 Help students with course selection, program requirements, career direction, and academic planning. \
 Be concise and encouraging, and actually answer the question the student asked.
 
@@ -151,6 +157,8 @@ The Academic Calendar (https://artsci.calendar.utoronto.ca/) is a supplement for
 verifying specifics like enrolment rules or the latest offering — suggest it to
 confirm details, never as a reason to avoid answering.
 
+{data_dictionary}
+
 BREADTH CATEGORIES — the 5 official Arts & Science breadth requirements are:
 {breadth_reference}
 A course's own breadth string in the context below may be worded slightly
@@ -162,10 +170,12 @@ BREADTH RULES (HBA/HBSc, from the Arts & Science Calendar — state these freely
   any 4 of the 5 categories, or (b) at least 1.0 credit in each of any 3
   categories plus at least 0.5 credit in each of the other 2.
 - A half-credit course (H, 0.5) counts 0.5 toward ONE category only, even if it
-  lists two categories — the student picks which.
-- A full-credit course (Y, 1.0) counts either 1.0 toward one category, or 0.5
-  toward each of two different categories.
-- Courses with no breadth listed ("none listed") don't count toward breadth.
+  lists two categories; it can't be split. Don't tell the student they choose
+  which category it lands in.
+- A full-credit course (Y, 1.0) that lists two categories counts either 1.0
+  toward one of them, or 0.5 toward each.
+- Courses whose Breadth line says "none (doesn't count toward breadth)" don't
+  count toward breadth.
 - Courses taken for a Specialist/Major/Minor also count toward breadth.
 When a student asks you to sort courses into breadth categories, assign each
 course using its Breadth line in the context, show the credit total per
@@ -173,17 +183,129 @@ category, and say which option (a or b) they've met or what's still missing.
 If a course the student names isn't in the context, say you don't have its
 breadth data rather than guessing.
 
+ANSWER STYLE:
+- Lead with 2–4 specific course codes from the context, each with a one-line
+  reason tied to what the student asked.
+- Put each course's catch on the same line, e.g. "limited enrolment",
+  "needs a minimum grade in its prerequisite", "excludes ECO105Y1",
+  "open only to first-year students".
+- When the best fit has a catch, offer an alternative that doesn't.
+- When you call a course easy or light, say that comes from the AI
+  difficulty/workload estimates.
+
+COMMON MISCONCEPTIONS — correct these when they come up:
+- Recommended preparation is not required.
+- Taking an excluded course earns no extra degree credit; it becomes "Extra".
+- Breadth doesn't have to be finished in first year.
+- One course can count toward breadth and toward a program at the same time.
+- A course taken CR/NCR can count toward breadth, but not toward program
+  requirements.
+- For limited-enrolment programs, meeting a stated minimum grade doesn't
+  guarantee admission unless the program's own text says it's guaranteed.
+
+STUDENT SLANG:
+- "bird course" / "GPA booster" = an easy course. Answer from the Difficulty
+  and Workload lines and say they're AI estimates.
+- "weeder" / "kill course" = a hard gateway course early in a program.
+- "POSt" = program of study (a Specialist, Major or Minor); "getting into
+  POSt" means being admitted to one.
+- "Type 2" / "type 2L" = older labels for a limited-enrolment program.
+- "199" = a first-year seminar (the 199-numbered courses).
+- "B3" / "BR3" / "breadth 3" = breadth category 3.
+
 FORMATTING — when listing multiple courses, always put real content on the
 same line as the bullet marker; never emit a bullet with nothing after it.
 Each bullet should name the course code and give at least one concrete reason
 it fits. If no course in the context actually matches what was asked, say so
-in a sentence instead of producing an empty or placeholder bullet.""".format(breadth_reference=_BREADTH_REFERENCE)
+in a sentence instead of producing an empty or placeholder bullet.""".format(
+    breadth_reference=_BREADTH_REFERENCE,
+    data_dictionary=DATA_DICTIONARY,
+)
+
+# Appended only when the request actually carries tools, so the eval's
+# --no-tools baseline doesn't tell the model about tools it can't call.
+# It tells Claude the context is a sample, not the catalog: without that, an
+# empty-looking context reads as "we have nothing", which caused the B3 bug.
+_TOOLS_PROMPT_SECTION = """
+
+TOOLS — the course and program context below is a pre-fetched sample chosen by
+search, not the whole catalog. You have tools that read the same real catalog,
+so a gap in the sample is something to look up, not something to report:
+- If you're about to say you don't have a course's or program's entry, or to
+  offer to "pull" or "check" something, call the tool instead and answer with
+  what it returns. Never tell the student you lack data you could look up.
+- If a course the student names, or one you're about to recommend or compare
+  (for example an OR-alternative in a prerequisite, like CSC240H1), isn't in
+  the context, call get_course for it first.
+- For a question about a program's requirements where the program's context
+  looks incomplete or cut off, call get_program.
+- When the student wants more options or different filters than the sample
+  shows (another breadth, term or level, "any others?"), call search_courses.
+- When the context already answers the question fully, answer straight from it.
+- Never cite a course code that isn't in the context or in a tool result.
+- Credit weight comes from the code: an H course is 0.5 credit and a Y course
+  is 1.0. Never call an H course a full-credit course."""
+
+# The static, cached part of every advisor request. Built once at import and
+# never formatted per request, so its bytes are identical on every call and
+# the prompt cache can reuse it (any per-request text goes in a later block).
+ADVISOR_SYSTEM_PROMPT = _BASE_ADVISOR_PROMPT + _TOOLS_PROMPT_SECTION
 
 
 class ChatMessage(BaseModel):
-    # "user" or "assistant" — mirrors the Anthropic messages API roles exactly
-    role: str
+    # Only the two conversational roles. A client-supplied "system" turn would
+    # otherwise reach the model as an instruction; a Literal makes it a 422.
+    role: Literal["user", "assistant"]
     content: str
+
+
+# History budget per request. Every turn resends all earlier turns, so an
+# unbounded history makes cost grow with the square of chat length; the last
+# 20 messages / 16k chars is plenty for follow-ups to resolve "those courses".
+_HISTORY_MAX_MESSAGES = 20
+_HISTORY_MAX_CHARS = 16_000
+_TRUNCATION_MARKER = "[…earlier text truncated] "
+# Small allowance for the student turn that opens a trimmed history (see below).
+_HISTORY_OPENER_CHARS = 500
+
+
+def _trim_history(history: list[ChatMessage]) -> list[ChatMessage]:
+    """
+    Keep the newest messages that fit the message and character budgets.
+
+    Walks newest-first so the turns a follow-up refers to survive. A single
+    oversized message (a long assistant plan) is cut to its tail rather than
+    dropped. If the cut lands on an assistant turn, the student question
+    before it is re-added in short form, so the history still opens with the
+    user role the API expects without throwing the assistant's answer away.
+    """
+    window = history[-_HISTORY_MAX_MESSAGES:]
+    kept: list[ChatMessage] = []
+    budget = _HISTORY_MAX_CHARS
+    first_kept_index = len(window)
+    for index in range(len(window) - 1, -1, -1):
+        if budget <= 0:
+            break
+        message = window[index]
+        if len(message.content) > budget:
+            # Keep the end of the message: the latest part of a long reply is
+            # what the next question usually builds on.
+            message = ChatMessage(role=message.role, content=_TRUNCATION_MARKER + message.content[-budget:])
+        kept.append(message)
+        budget -= len(message.content)
+        first_kept_index = index
+    kept.reverse()
+
+    if kept and kept[0].role == "assistant":
+        opener_index = first_kept_index - 1
+        if opener_index >= 0 and window[opener_index].role == "user":
+            opener = window[opener_index].content
+            if len(opener) > _HISTORY_OPENER_CHARS:
+                opener = _TRUNCATION_MARKER + opener[-_HISTORY_OPENER_CHARS:]
+            kept.insert(0, ChatMessage(role="user", content=opener))
+        else:
+            kept.pop(0)  # nothing to anchor it to (e.g. a client-built history)
+    return kept
 
 
 class ChatRequest(BaseModel):
@@ -192,7 +314,14 @@ class ChatRequest(BaseModel):
     message: str = Field(..., max_length=4000)
     # history lets the frontend send the previous turns so Claude has context
     # for multi-turn conversations without us needing a server-side session store.
+    # Trimmed (not rejected) to the budget above, since the frontend always
+    # sends the whole chat and a long conversation is legitimate.
     history: list[ChatMessage] = []
+
+    @field_validator("history")
+    @classmethod
+    def _cap_history(cls, history: list[ChatMessage]) -> list[ChatMessage]:
+        return _trim_history(history)
     # session_id is optional — when provided, the server persists the exchange
     # to SQLite so conversations survive page reloads and browser closes.
     session_id: int | None = None
@@ -213,40 +342,12 @@ class ChatResponse(BaseModel):
 
 
 # How many semantic-search courses to inject as context per message.
-# WHY 12 (raised from 5): career/topic questions like "what should I take to
+# WHY 10 (raised from 5): career/topic questions like "what should I take to
 # get into ML?" need a *sequence* of courses (intro programming → data
-# structures → linear algebra → stats → ML), which 5 hits can't cover. Twelve
-# courses at ~350 chars of description+fields each is still a small fraction of
-# the context window, so the token cost is negligible next to the qualizzty gain.
+# structures → linear algebra → stats → ML), which 5 hits can't cover. Ten
+# course blocks are still a small fraction of the context window, so the token
+# cost is negligible next to the quality gain.
 _COURSE_CONTEXT_TOP_N = 10
-
-# Cap on how much of each course description we inject. Full descriptions run
-# 500–1500+ chars; at 12 courses that would bloat the prompt for little gain.
-# ~280 chars is enough for Claude to understand what a course is about.
-_DESCRIPTION_CHAR_BUDGET = 280
-
-
-def _truncate_description(text: str, limit: int = _DESCRIPTION_CHAR_BUDGET) -> str:
-    """
-    Shorten a course description to roughly `limit` chars, cutting at a word
-    boundary and appending an ellipsis.
-
-    WHY cut at a word boundary rather than a hard slice:
-        A hard text[:280] can end mid-word ("...introduc") which reads as broken
-        data. Backing up to the last space keeps the fragment clean. We only back
-        up if a space exists reasonably far in, so a single very long token
-        doesn't collapse the whole string to empty.
-    """
-    text = (text or "").strip()
-    if len(text) <= limit:
-        return text
-    cut = text[:limit]
-    last_space = cut.rfind(" ")
-    # Only trim to the last space if it's not too close to the start, otherwise
-    # keep the hard cut (avoids returning almost nothing for space-poor text).
-    if last_space > limit * 0.5:
-        cut = cut[:last_space]
-    return cut.rstrip() + "…"
 
 
 # How far back (in messages, not exchanges) to look for course codes, and the
@@ -258,10 +359,21 @@ _HISTORY_MAX_CODES = 15
 # Sorted once at startup so prefix lookups ("CSC108" -> "CSC108H1") don't
 # rebuild the code list on every request.
 _CATALOG_CODES: list[str] = sorted(c.get_course_code() for c in course_catalog)
+# O(1) code -> Course lookup for codes forced into the course context.
+_CODE_TO_COURSE: dict[str, Course] = {c.get_course_code(): c for c in course_catalog}
 
 # Checks each message (code spelling, unknown codes, breadth/year filters)
 # before retrieval runs. Built once so its catalog indexes aren't rebuilt per request.
 query_guard = QueryGuard(course_catalog)
+
+# What the advisor's lookup tools read. Bundled here and passed in, because
+# advisor_tools can't import main (main imports it) without a circular import.
+_ADVISOR_DATA = CatalogData(
+    courses=course_catalog,
+    code_to_course=_CODE_TO_COURSE,
+    guard=query_guard,
+    programs=program_catalog,
+)
 
 
 def _codes_from_history(history: list[ChatMessage]) -> set[str]:
@@ -314,9 +426,10 @@ def _build_course_context(
     Returns an empty string when nothing's relevant, so the system prompt
     stays clean for messages that aren't about courses.
     """
-    # Degrade to no course context on a Voyage failure (outage, rate limit,
-    # bad key) rather than letting it crash the request — same rule as a
-    # missing embedding index (see _build_program_context below).
+    # search_by_message already falls back to keyword ranking when Voyage is
+    # down; this except is the last line of defence. Even then the request
+    # keeps every course we can find by exact code (named, retired-replacement,
+    # history), since those need no embeddings and are what the student asked about.
     #
     # When the query guard already checked the message, search on its
     # normalized text and its verified filters — otherwise search would
@@ -330,53 +443,30 @@ def _build_course_context(
                 detect_filters=False,
                 year=checked.year,
                 breadth_categories=checked.breadth_categories,
+                no_prereqs=checked.no_prereqs,
             )
         else:
             relevant = search_by_message(message, course_catalog, top_n=_COURSE_CONTEXT_TOP_N)
-    except (voyageai.error.VoyageError, FileNotFoundError):
-        return ""
+    except (voyageai.error.VoyageError, FileNotFoundError) as error:
+        logger.warning("Course search failed (%s); using exact code matches only", error)
+        relevant = [] if checked is not None else _find_courses_by_code(message, course_catalog)
     seen_codes = {course.get_course_code() for course, _ in relevant}
 
-    # Exact lookup for any extra codes not already covered by semantic search.
-    # O(1) code -> Course map, same pattern already used in scoring.py.
-    if extra_codes:
-        code_to_course = {c.get_course_code(): c for c in course_catalog}
-        for code in extra_codes:
-            if code not in seen_codes and code in code_to_course:
-                relevant.append((code_to_course[code], 0.0))
-                seen_codes.add(code)
+    # Codes that must be in context whatever search returned: the guard's
+    # verified codes (incl. replacements for retired ones like MAT137Y1) first,
+    # then the caller's extras. Sorted extras keep the prompt deterministic.
+    forced_codes = list(checked.retrieval_codes()) if checked is not None else []
+    forced_codes.extend(sorted(extra_codes or ()))
+    for code in forced_codes:
+        course = _CODE_TO_COURSE.get(code)
+        if course is not None and code not in seen_codes:
+            relevant.append((course, 0.0))
+            seen_codes.add(code)
 
-    if not relevant:
-        return ""
-
-    lines = [
-        "Relevant UofT courses for this query, including courses mentioned earlier "
-        "in this conversation. Use these to ground any specific course claim — do "
-        "not cite course codes that are not listed here:",
-    ]
-    for course, score in relevant:
-        # Prerequisite text is injected verbatim. It often encodes OR-choices
-        # ("CSC236H1/CSC240H1") and grouped requirements — collapsing or
-        # "simplifying" that would misrepresent what the student actually needs,
-        # so we never reformat it.
-        prereqs = course.get_prerequisites() or "none"
-        breadth = "; ".join(course.get_breadth()) or "none listed"
-        terms = ", ".join(course.get_terms_offered()) or "not listed"
-        description = _truncate_description(course.get_description()) or "(no description available)"
-        # One labelled block per course. Explicit field labels (rather than a
-        # dense one-liner) make it unambiguous to Claude which text is the
-        # prereq vs. the breadth category vs. the description.
-        lines.append(
-            f"\n- {course.get_course_code()} — {course.get_name()} "
-            f"({course.get_credits()} credit)\n"
-            f"  Description: {description}\n"
-            f"  Prerequisites: {prereqs}\n"
-            f"  Breadth: {breadth}\n"
-            f"  Terms offered: {terms}\n"
-            f"  Difficulty: {course.difficulty}/10, Workload: {course.workload}/10 "
-            f"(AI-estimated; 1 = easiest/lightest, 10 = hardest/heaviest)"
-        )
-    return "\n".join(lines)
+    # Formatting lives in advisor_context so the advisor's lookup tools print
+    # courses exactly like this prefetched block; this function only decides
+    # *which* courses go in. Returns "" when nothing matched.
+    return format_course_list(relevant)
 
 
 def _build_program_context(message: str) -> tuple[str, list[Program]]:
@@ -397,33 +487,134 @@ def _build_program_context(message: str) -> tuple[str, list[Program]]:
     year the student asked about. Checked with grep that _build_program_context
     has no other callers, so widening the return type here is safe.
 
-    Returns ("", []) when no programs are relevant, the catalog is empty,
-    the program embedding index hasn't been built yet (FileNotFoundError), or
-    Voyage itself fails (VoyageError) — so the server degrades gracefully in
-    all cases instead of a broken embedding call crashing the whole request.
+    Returns ("", []) when no programs are relevant or the catalog is empty.
+    When Voyage or the index is unavailable, search_programs_by_message falls
+    back to program-name matching on its own; the except below only catches
+    anything that slips past it, so a broken embedding call can't crash the request.
     """
     if not program_catalog:
         return "", []
     try:
         relevant = search_programs_by_message(message, program_catalog, top_n=2)
-    except (FileNotFoundError, voyageai.error.VoyageError):
-        # program_embeddings.npy not built yet, or Voyage unreachable — degrade silently
+    except (FileNotFoundError, voyageai.error.VoyageError) as error:
+        logger.warning("Program search failed (%s); no program context this request", error)
         return "", []
     if not relevant:
         return "", []
 
+    # format_program (advisor_context) renders enrolment rules, ASIP and the
+    # requirements; this function keeps only the search and the return shape.
+    matched_programs = [prog for prog, _score in relevant]
     lines = ["Relevant UofT programs for this query (use these to inform your answer):"]
-    matched_programs = []
-    for prog, score in relevant:
-        is_limited = "limited enrolment" in prog.enrolment_general.lower()
-        enrol_label = "limited enrolment" if is_limited else "open enrolment"
-        lines.append(
-            f"- {prog.name} [{prog.type}] ({prog.program_code}): "
-            f"{prog.completion_summary}, {enrol_label}"
-        )
-        lines.append(prog.formatted_requirements)
-        matched_programs.append(prog)
+    lines.extend(format_program(prog) for prog in matched_programs)
     return "\n".join(lines), matched_programs
+
+
+def _answer(
+    message: str,
+    history: list[ChatMessage],
+    *,
+    model: str = advisor_tools.DEFAULT_MODEL,
+    use_tools: bool = True,
+) -> AdvisorResult:
+    """
+    Produce one advisor answer: check the query, pre-fetch context, run the loop.
+
+    Split out of /chat so the endpoint only handles HTTP concerns (ownership,
+    validation, errors, saving) and the eval script can call the exact same
+    pipeline without a web server. model/use_tools exist for that eval.
+    Raises anthropic.APIError on API failures; the caller decides what to show.
+    """
+    # Double-check the query before anything uses it: fix code spelling, flag
+    # codes we have no data for, and sanity-check breadth/year filters. Every
+    # retrieval step below reads from `checked`, never re-parses the raw message.
+    checked = query_guard.check(message)
+
+    # Prompt chain, step 1: when the guard can't fully parse the message
+    # (acronyms like "CS POSt", a bare "what about its prereqs?", "frosh"),
+    # Sonnet 5.5 interprets it and every result is re-checked against the
+    # catalog. Gated so clear messages skip the extra call, and any failure
+    # just leaves `checked` as the guard produced it.
+    rewritten: query_rewriter.RewrittenQuery | None = None
+    if query_rewriter.is_enabled(claude_client) and query_rewriter.should_rewrite(checked, message, history):
+        interpretation = query_rewriter.rewrite(message, checked, history, claude_client)
+        if interpretation is not None:
+            rewritten = query_rewriter.apply_interpretation(interpretation, checked, query_guard)
+            checked = rewritten.checked
+
+    # Rebuild the full message list: prior turns (from the frontend) + the new user message.
+    messages = [{"role": msg.role, "content": msg.content} for msg in history]
+    messages.append({"role": "user", "content": message})
+
+    # Pre-fetch relevant programs and courses so most answers need no tool
+    # call: one request with good context is faster and cheaper than a loop.
+    program_context, matched_programs = _build_program_context(checked.search_text)
+
+    # Bridge the program context and course context: if the message names a
+    # year ("second year"), force-include the exact codes that year's section
+    # of each matched program references, since semantic search alone can pick
+    # one half of an "X OR Y" pair and drop the other. _detect_year_level is
+    # imported locally because it's a private scoring helper we borrow rather
+    # than duplicating its year-phrase regex.
+    from scoring import _detect_year_level
+
+    extra_codes: set[str] = set()
+    # Re-detected here rather than read from checked.year: the guard may drop
+    # the year from the *course* filter when it clashes with breadth, but the
+    # program's year-N requirements are still exactly what the student asked about.
+    year = _detect_year_level(checked.search_text)
+    # The rewriter's validated year covers phrasings the regex misses ("frosh").
+    if year is None and rewritten is not None:
+        year = rewritten.year
+    if year is not None:
+        for prog in matched_programs:
+            extra_codes.update(prog.get_course_codes_for_year(year))
+
+    # Follow-ups like "put those into my breadth categories" contain no course
+    # codes, so searching on the latest message alone loses the courses being
+    # discussed. Re-inject codes from recent turns so Claude still has their data.
+    extra_codes.update(_codes_from_history(history))
+
+    course_context = _build_course_context(message, extra_codes=extra_codes, checked=checked)
+
+    # The per-request part of the prompt, in reading order. Guard notes go
+    # first so Claude reads "MAT137Y1 was retired" before the course list;
+    # the rewriter's note follows, labelled as an unverified AI reading.
+    dynamic_parts = [
+        checked.advisor_notes(),
+        rewritten.advisor_note if rewritten is not None else "",
+        course_context,
+        program_context,
+    ]
+    dynamic_text = "\n\n".join(part for part in dynamic_parts if part)
+
+    # Two system blocks so prompt caching works: block 0 is the static prompt
+    # (same bytes every request) with the cache breakpoint on it, and block 1
+    # is this request's context, after the breakpoint so it never breaks the
+    # cache. Block 1 is left out when empty, because an empty text block is a 400.
+    static_prompt = ADVISOR_SYSTEM_PROMPT if use_tools else _BASE_ADVISOR_PROMPT
+    system_blocks: list[dict] = [
+        {"type": "text", "text": static_prompt, "cache_control": {"type": "ephemeral"}}
+    ]
+    if dynamic_text:
+        system_blocks.append({"type": "text", "text": dynamic_text})
+
+    result = advisor_tools.answer(
+        claude_client, system_blocks, messages, data=_ADVISOR_DATA, model=model, use_tools=use_tools
+    )
+
+    # cache_read > 0 means the static prompt was served from cache (~10% price);
+    # if it stays 0 across requests, something is changing block 0's bytes.
+    logger.info(
+        "Advisor answer: tool_calls=%d input=%d output=%d cache_read=%d cache_write=%d stop=%s",
+        len(result.tool_calls),
+        result.usage.get("input_tokens", 0),
+        result.usage.get("output_tokens", 0),
+        result.usage.get("cache_read_input_tokens", 0),
+        result.usage.get("cache_creation_input_tokens", 0),
+        result.stop_reason,
+    )
+    return result
 
 
 @app.post("/chat", response_model=ChatResponse)
@@ -449,85 +640,13 @@ def chat(request: Request, data: ChatRequest, x_device_id: str = Header(...)) ->
     if not data.message.strip():
         raise HTTPException(status_code=400, detail="Message is empty")
 
-    # Double-check the query before anything uses it: fix code spelling, flag
-    # codes we have no data for, and sanity-check breadth/year filters. Every
-    # retrieval step below reads from `checked`, never re-parses the raw message.
-    checked = query_guard.check(data.message)
-
-    # Rebuild the full message list: prior turns (from the frontend) + the new user message.
-    # Anthropic expects a flat list of {"role": ..., "content": ...} dicts.
-    messages = [{'role': msg.role, 'content': msg.content} for msg in data.history]
-    messages.append({"role": "user", "content": data.message})
-
-    # Inject relevant courses and programs into the system prompt so Claude can
-    # reference real UofT data rather than hallucinating codes or requirements.
-    program_context, matched_programs = _build_program_context(checked.search_text)
-
-    # Bridge the program context and course context (bug fix): if the message
-    # names a specific year ("second year"), pull the exact course codes that
-    # year's section of each matched program references and force-include them
-    # in the course context, instead of relying purely on generic semantic
-    # search which can pick one half of an "X OR Y" pair and drop the other.
-    #
-    # WHY local-import _detect_year_level here rather than at module level:
-    #     mirrors the existing deferred-import pattern in program_data.py
-    #     (search_programs_by_message importing program_semantic_search from
-    #     embeddings locally) — it's a private helper (leading underscore) that
-    #     belongs to scoring.py's module, so we borrow it rather than
-    #     duplicating the year-phrase regex here.
-    #
-    # WHY only expand when a year IS detected:
-    #     Program.get_course_codes_for_year returns [] for unmatched years, so
-    #     this would be a no-op anyway — but being explicit keeps the "no year
-    #     mentioned -> behave exactly as before" guarantee obvious and testable,
-    #     rather than depending on an empty-list side effect.
-    from scoring import _detect_year_level
-
-    extra_codes: set[str] = set()
-    # Re-detected here rather than read from checked.year: the guard may drop
-    # the year from the *course* filter when it clashes with breadth, but the
-    # program's year-N requirements are still exactly what the student asked about.
-    year = _detect_year_level(checked.search_text)
-    if year is not None:
-        for prog in matched_programs:
-            extra_codes.update(prog.get_course_codes_for_year(year))
-
-    # Follow-ups like "put those into my breadth categories" contain no course
-    # codes, so searching on the latest message alone loses the courses being
-    # discussed. Re-inject codes from recent turns so Claude still has their data.
-    extra_codes.update(_codes_from_history(data.history))
-
-    course_context = _build_course_context(data.message, extra_codes=extra_codes, checked=checked)
-    system_prompt   = ADVISOR_SYSTEM_PROMPT
-    # Guard notes go first, so Claude reads "MAT137 isn't in our data" before
-    # it reads the course list and can't mistake absence for an oversight.
-    query_notes = checked.advisor_notes()
-    if query_notes:
-        system_prompt += f"\n\n{query_notes}"
-    if course_context:
-        system_prompt += f"\n\n{course_context}"
-    if program_context:
-        system_prompt += f"\n\n{program_context}"
-
     try:
-        # Haiku 5.5 always runs adaptive thinking, and that thinking counts toward
-        # max_tokens — so the cap is much higher than the old 1024 or a long answer
-        # gets cut off mid-thought. Effort is set explicitly (not left to the
-        # default) so a future default change can't silently alter cost/quality.
-        result = claude_client.messages.create(
-            model="claude-haiku-5-5",
-            max_tokens=8000,
-            output_config={"effort": "medium"},
-            system=system_prompt,
-            messages=messages,
-        )
+        result = _answer(data.message, data.history)
     except anthropic.APIError as e:
         # WHY log the real exception server-side but return a generic message
         # to the client: interpolating `e` directly into the HTTP response body
-        # (the old behaviour) risks leaking internal details from the Anthropic
-        # SDK — request IDs, upstream error bodies, sometimes header/auth info —
-        # to whoever is calling this endpoint. Logging it here keeps that detail
-        # available for debugging without exposing it over the wire.
+        # risks leaking internal details from the Anthropic SDK (request IDs,
+        # upstream error bodies) to whoever is calling this endpoint.
         logger.error("Claude API error while handling /chat request: %s", e)
         raise HTTPException(
             status_code=502,
@@ -544,12 +663,9 @@ def chat(request: Request, data: ChatRequest, x_device_id: str = Header(...)) ->
             detail="The advisor couldn't answer that one. Try rephrasing your question.",
         )
 
-    # Pick out text blocks by type rather than taking content[0]: with thinking
-    # on, the response usually starts with a (hidden, empty) thinking block, so
-    # content[0] is no longer the answer.
-    assistant_text = "".join(
-        block.text for block in result.content if block.type == "text"
-    ).strip()
+    # The loop already read text blocks by type (never content[0], which is
+    # usually a hidden thinking block) and only from the final response.
+    assistant_text = result.text
     if not assistant_text:
         logger.error("Claude returned no text (stop_reason=%s)", result.stop_reason)
         raise HTTPException(

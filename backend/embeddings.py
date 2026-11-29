@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import numpy as np
 import voyageai
+
+logger = logging.getLogger(__name__)
 
 # ── Client singleton ─────────────────────────────────────────────────────────
 # Voyage API calls replace the local sentence-transformers model — that model
@@ -21,10 +24,15 @@ _MODEL = "voyage-3-lite"
 _MAX_BATCH_SIZE = 1000
 
 
+# Per-request timeout for Voyage calls. The client default is no timeout, so a
+# hung Voyage request would hang /chat with it; 5 s is far above a normal
+# single-query embed (~200 ms) but short enough that a student isn't left waiting.
+_TIMEOUT_SECONDS = 5.0
+
 def get_client() -> voyageai.Client:
     global _client
     if _client is None:
-        _client = voyageai.Client()
+        _client = voyageai.Client(timeout=_TIMEOUT_SECONDS)
     return _client
 
 
@@ -38,13 +46,20 @@ def encode(texts: list[str], input_type: str | None = None) -> np.ndarray:
 
     Splits into <=1000-text requests since that's Voyage's hard per-request
     limit; single queries (the common runtime case) never hit this path.
+
+    Failures are logged here and re-raised, so callers can fall back to
+    keyword retrieval while the log still records that an outage happened.
     """
     client = get_client()
     all_embeddings: list[list[float]] = []
-    for i in range(0, len(texts), _MAX_BATCH_SIZE):
-        batch = texts[i:i + _MAX_BATCH_SIZE]
-        result = client.embed(batch, model=_MODEL, input_type=input_type)
-        all_embeddings.extend(result.embeddings)
+    try:
+        for i in range(0, len(texts), _MAX_BATCH_SIZE):
+            batch = texts[i:i + _MAX_BATCH_SIZE]
+            result = client.embed(batch, model=_MODEL, input_type=input_type)
+            all_embeddings.extend(result.embeddings)
+    except voyageai.error.VoyageError as error:
+        logger.warning("Voyage embed failed (%s: %s)", type(error).__name__, error)
+        raise
     return np.array(all_embeddings)
 
 
@@ -70,6 +85,7 @@ def semantic_search(
     query: str,
     top_n: int = 5,
     allowed_codes: set[str] | None = None,
+    excluded_codes: set[str] | None = None,
 ) -> list[tuple[str, float]]:
     """
     Find the top_n most semantically similar courses for a free-text query.
@@ -77,12 +93,16 @@ def semantic_search(
     Returns (course_code, cosine_similarity) pairs sorted highest-first.
 
     Args:
-        query:         Free-text search string (stop-word-stripped recommended).
-        top_n:         Maximum number of results to return.
-        allowed_codes: When provided, only these course codes can be returned;
-                       everything else is masked out before the top-N pick.
-                       Filtering here (not after the search) guarantees we still
-                       return a full top_n even when many courses are excluded.
+        query:          Free-text search string (stop-word-stripped recommended).
+        top_n:          Maximum number of results to return.
+        allowed_codes:  When provided, only these course codes can be returned;
+                        everything else is masked out before the top-N pick.
+                        Filtering here (not after the search) guarantees we still
+                        return a full top_n even when many courses are excluded.
+        excluded_codes: Codes that can never be returned (hidden course kinds,
+                        courses the caller already shows). Separate from
+                        allowed_codes because None there means "no filter",
+                        and callers rely on that distinction.
 
     Uses cosine similarity, not a raw dot product, because the stored vectors
     aren't normalised — a plain dot product would just reward courses with
@@ -101,6 +121,11 @@ def semantic_search(
         # sentinel could collide with a real score.
         mask = np.array([c in allowed_codes for c in codes], dtype=bool)
         sims = np.where(mask, sims, -np.inf)
+    if excluded_codes:
+        # Same -inf mask, applied after the allow-list, so exclusion wins
+        # when a code appears in both.
+        hidden = np.array([c in excluded_codes for c in codes], dtype=bool)
+        sims = np.where(hidden, -np.inf, sims)
 
     # Drop masked-out (-inf) entries entirely rather than just sorting them
     # last — otherwise a narrow allowed_codes filter (fewer real candidates

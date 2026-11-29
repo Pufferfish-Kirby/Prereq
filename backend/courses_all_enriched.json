@@ -68,7 +68,7 @@
       "Creative and Cultural Representations (1)",
       "Society and its Institutions (3)"
     ],
-    "credit_value": 0.5,
+    "credit_value": 1.0,
     "section_types": {
       "LEC": "In Person"
     },
@@ -143,7 +143,7 @@
     "breadth_requirements": [
       "Creative and Cultural Representations (1)"
     ],
-    "credit_value": 0.5,
+    "credit_value": 1.0,
     "section_types": {
       "LEC": "In Person"
     },
@@ -1811,7 +1811,7 @@
     "breadth_requirements": [
       "Living Things and Their Environment (4)"
     ],
-    "credit_value": 0.5,
+    "credit_value": 1.0,
     "section_types": {
       "PRA": "In Person",
       "LEC": "In Person"
@@ -2876,7 +2876,7 @@
     "breadth_requirements": [
       "None"
     ],
-    "credit_value": 0.5,
+    "credit_value": 1.0,
     "section_types": {
       "LEC": "In Person"
     },
@@ -3373,7 +3373,7 @@
     "breadth_requirements": [
       "None"
     ],
-    "credit_value": 0.5,
+    "credit_value": 1.0,
     "section_types": {
       "LEC": "In Person"
     },
@@ -7529,7 +7529,8 @@
     "breadth_requirements": [
       "None"
     ],
-    "credit_value": 1.0,
+    "credit_value": 0.5,
+    "section_code": "Y",
     "section_types": {
       "LEC": "In Person"
     },
@@ -9298,7 +9299,8 @@
     "breadth_requirements": [
       "Creative and Cultural Representations (1)"
     ],
-    "credit_value": 1.0,
+    "credit_value": 0.5,
+    "section_code": "Y",
     "section_types": {
       "LEC": "In Person"
     },
@@ -14429,7 +14431,7 @@
     "breadth_requirements": [
       "The Physical and Mathematical Universes (5)"
     ],
-    "credit_value": 0.5,
+    "credit_value": 1.0,
     "section_types": {
       "LEC": "In Person",
       "TUT": "In Person"
@@ -19347,7 +19349,7 @@
     "breadth_requirements": [
       "None"
     ],
-    "credit_value": 0.5,
+    "credit_value": 1.0,
     "section_types": {
       "LEC": "In Person"
     },
@@ -21266,7 +21268,8 @@
     "breadth_requirements": [
       "Society and its Institutions (3)"
     ],
-    "credit_value": 1.0,
+    "credit_value": 0.5,
+    "section_code": "Y",
     "section_types": {
       "LEC": "In Person"
     },
@@ -21533,7 +21536,7 @@
     "breadth_requirements": [
       "Society and its Institutions (3)"
     ],
-    "credit_value": 0.5,
+    "credit_value": 1.0,
     "section_types": {
       "LEC": "In Person"
     },
@@ -22597,7 +22600,8 @@
     "breadth_requirements": [
       "Living Things and Their Environment (4)"
     ],
-    "credit_value": 1.0,
+    "credit_value": 0.5,
+    "section_code": "Y",
     "section_types": {
       "TUT": "In Person",
       "LEC": "In Person"
@@ -24519,7 +24523,7 @@
     "sessions": [
       "20271"
     ],
-    "department": "",
+    "department": "Department of English",
     "description": "Sustained study and creative practice with respect to a topic pertaining to Creative Writing: e.g., writing for children; science fiction and fantasy; digital/interactive stories; writing across culture; writing and the environment. Content varies with instructors. Class format may include seminar discussion and a workshop devoted to student writing. See Department website for current offerings. Course may not be repeated under the same subtitle. Priority enrolment will be given to students enrolled in the Creative Writing Program.",
     "prerequisites": "4.0 credits including ENG289H1",
     "corequisites": "",
@@ -27015,7 +27019,8 @@
     "breadth_requirements": [
       "Thought, Belief and Behaviour (2)"
     ],
-    "credit_value": 1.0,
+    "credit_value": 0.5,
+    "section_code": "Y",
     "section_types": {
       "LEC": "In Person"
     },
@@ -27039,7 +27044,7 @@
     "breadth_requirements": [
       "Society and its Institutions (3)"
     ],
-    "credit_value": 0.5,
+    "credit_value": 1.0,
     "section_types": {
       "LEC": "In Person",
       "TUT": "In Person"
@@ -29170,7 +29175,8 @@
     "breadth_requirements": [
       "None"
     ],
-    "credit_value": 1.0,
+    "credit_value": 0.5,
+    "section_code": "Y",
     "section_types": {
       "LEC": "In Person"
     },
@@ -29976,7 +29982,7 @@
     "breadth_requirements": [
       "Creative and Cultural Representations (1)"
     ],
-    "credit_value": 0.5,
+    "credit_value": 1.0,
     "section_types": {
       "LEC": "In Person"
     },
@@ -43165,7 +43171,7 @@
     "exclusions": "",
     "recommended_preparation": "",
     "breadth_requirements": [],
-    "credit_value": 0.5,
+    "credit_value": 1.0,
     "section_types": {
       "LEC": "In Person"
     },
@@ -44262,7 +44268,8 @@
     "breadth_requirements": [
       "None"
     ],
-    "credit_value": 1.0,
+    "credit_value": 0.5,
+    "section_code": "Y",
     "section_types": {
       "LEC": "In Person"
     },
@@ -49034,7 +49041,8 @@
     "breadth_requirements": [
       "Creative and Cultural Representations (1)"
     ],
-    "credit_value": 1.0,
+    "credit_value": 0.5,
+    "section_code": "Y",
     "section_types": {
       "LEC": "In Person"
     },
@@ -49156,7 +49164,8 @@
     "breadth_requirements": [
       "Creative and Cultural Representations (1)"
     ],
-    "credit_value": 1.0,
+    "credit_value": 0.5,
+    "section_code": "Y",
     "section_types": {
       "LEC": "In Person"
     },
@@ -74384,7 +74393,7 @@
     "breadth_requirements": [
       "None"
     ],
-    "credit_value": 0.5,
+    "credit_value": 1.0,
     "section_types": {
       "LEC": "In Person"
     },
@@ -74855,7 +74864,8 @@
     "breadth_requirements": [
       "TBA"
     ],
-    "credit_value": 1.0,
+    "credit_value": 0.5,
+    "section_code": "Y",
     "section_types": {
       "LEC": "In Person"
     },
@@ -76732,7 +76742,8 @@
     "exclusions": "",
     "recommended_preparation": "",
     "breadth_requirements": [],
-    "credit_value": 1.0,
+    "credit_value": 0.5,
+    "section_code": "Y",
     "section_types": {
       "LEC": "In Person"
     },
@@ -76904,7 +76915,8 @@
     "breadth_requirements": [
       "None"
     ],
-    "credit_value": 1.0,
+    "credit_value": 0.5,
+    "section_code": "Y",
     "section_types": {
       "LEC": "In Person"
     },

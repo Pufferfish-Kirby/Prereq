@@ -226,11 +226,12 @@ keys.txt
 test_claude.py
 backend/courses.json
 backend/courses_slim.json
-backend/data_pulling.py
 backend/practice.py
 backend/consolidate_courses.py
 backend/build_embeddings.py
-backend/scripts/
+# data_pulling.py and scripts/ are tracked on purpose: they hold the scraper and
+# credit-weight fixes (re-scrapes must not reintroduce those bugs) and the
+# eval_advisor.py quality check that tests/test_scrape_programs.py relies on.
 
 # WHY these ARE tracked despite being generated: main.py's actual runtime
 # code path reads these five files directly (scoring.py, embeddings.py,

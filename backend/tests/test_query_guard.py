@@ -4,6 +4,7 @@ Tests for query_guard.py — the checking layer between a raw chat message and r
 No mocks: QueryGuard is pure regex + catalog lookups, so these run against the
 real courses_all_enriched.json catalog (offline, no Voyage/Claude). That keeps
 them honest about real data gaps, e.g. retired codes like MAT137Y1 (now MAT148/149).
+The one monkeypatch (_filter_by_year) forces an empty pool the real data never has.
 """
 import pytest
 
@@ -41,13 +42,58 @@ def test_short_codes_resolve_to_full_catalog_codes(guard):
 
 
 def test_code_missing_from_catalog_gets_flagged_with_nearby_suggestions(guard):
+    # CAR221H1 is cited by programs but has no catalog entry and no successor
+    # in any exclusion text, so only the "nearby numbers" hint is available.
+    checked = guard.check("is CAR221 worth it?")
+    assert checked.unknown_codes == ["CAR221"]
+    assert checked.related == {}
+    assert all(code.startswith("CAR2") for code in checked.suggestions["CAR221"])
+    assert "CAR221 is not in Prereq's course data" in checked.advisor_notes()
+
+
+@pytest.mark.parametrize(("message", "retired_code", "replacements"), [
     # MAT137Y1 was retired (replaced by MAT148H1 + MAT149H1) but students still
     # ask about it — exactly the case where Claude would describe it from memory.
-    checked = guard.check("should I take MAT137?")
-    assert checked.unknown_codes == ["MAT137"]
-    assert checked.suggestions["MAT137"]
-    assert all(code.startswith("MAT1") for code in checked.suggestions["MAT137"])
-    assert "MAT137 is not in Prereq's course data" in checked.advisor_notes()
+    ("should I take MAT137?", "MAT137Y1", ["MAT148H1", "MAT149H1"]),
+    ("MAT157Y1 vs the new sequence", "MAT157Y1", ["MAT158H1", "MAT159H1"]),
+    # HST no longer exists as a department at all (renamed PHS), so the
+    # retired lookup must run before the "real department?" check.
+    ("is HST209 hard?", "HST209H1", ["PHS209H1"]),
+])
+def test_retired_codes_point_to_their_replacements(guard, message, retired_code, replacements):
+    checked = guard.check(message)
+    assert checked.retired == {retired_code: replacements}
+    assert checked.unknown_codes == []  # retired is its own, more specific, case
+    assert all(code in checked.retrieval_codes() for code in replacements)
+    assert f"{retired_code} was retired; its replacement is {' + '.join(replacements)}" in checked.advisor_notes()
+
+
+def test_every_hand_mapped_replacement_exists_and_excludes_the_old_code():
+    # Guards the hand-written map against catalog refreshes: each replacement
+    # must still exist and still list the retired code in its exclusions.
+    from query_guard import RETIRED_CODES
+    by_code = {c.get_course_code(): c for c in courses}
+    for old, new in RETIRED_CODES.items():
+        assert old not in by_code, f"{old} is back in the catalog; drop it from RETIRED_CODES"
+        for code in new:
+            assert old in by_code[code].get_exclusions(), f"{code} no longer excludes {old}"
+
+
+def test_unmapped_missing_code_lists_courses_that_exclude_it(guard):
+    # STA248H1 isn't hand-mapped (16 courses exclude it, none is a clear
+    # successor), so the hint is labelled related, same department first.
+    checked = guard.check("is STA248 still offered?")
+    assert checked.unknown_codes == ["STA248"]
+    related = checked.related["STA248"]
+    assert related and all(code.startswith("STA") for code in related)
+    assert "related, not necessarily equivalent" in checked.advisor_notes()
+    # The nearby-number hint must not repeat a course already listed as related.
+    assert not set(checked.suggestions["STA248"]) & set(related)
+
+
+def test_retrieval_codes_merge_known_and_replacement_codes_without_duplicates(guard):
+    checked = guard.check("CSC108 and MAT137 and MAT148")
+    assert checked.retrieval_codes() == ["CSC108H1", "MAT148H1", "MAT149H1"]
 
 
 @pytest.mark.parametrize("message", [
@@ -95,3 +141,85 @@ def test_search_text_is_capped_but_original_is_kept(guard):
 
 def test_plain_message_produces_no_notes(guard):
     assert guard.check("what are some fun psychology courses?").advisor_notes() == ""
+
+
+def test_completed_breadth_reaches_the_filter_as_the_remaining_categories(guard):
+    # The guard's note says "treat these as facts", so a filter TO the finished
+    # categories would be stated to Claude as verified. It must be the rest.
+    checked = guard.check("I took BR1 and BR3, what's left?")
+    assert checked.breadth_categories == {2, 4, 5}
+
+
+def test_students_own_year_is_not_a_course_filter(guard):
+    checked = guard.check("I'm done with first year, need breadth 3")
+    assert checked.year is None
+    assert checked.breadth_categories == {3}
+
+
+# ── No-prerequisite filter ───────────────────────────────────────────────
+from scoring import _filter_by_breadth, _filter_no_prereqs  # noqa: E402
+
+
+@pytest.mark.parametrize("message", [
+    "give me a B3 course with no prerequisites",
+    "Can you give me a B3 course with no prereqs?",
+])
+def test_screenshot_query_gets_breadth_and_no_prereq_filters_with_real_counts(guard, message):
+    checked = guard.check(message)
+    assert checked.breadth_categories == {3}
+    assert checked.no_prereqs is True
+    # The counts in the note are stated to Claude as facts, so they must match
+    # the real catalog: 958 breadth-3 courses, 279 of them with blank prereqs.
+    real_pool = _filter_no_prereqs(_filter_by_breadth(courses, {3}))
+    assert checked.breadth_pool_size == 958
+    assert checked.no_prereq_pool_size == len(real_pool) == 279
+    notes = checked.advisor_notes()
+    assert "279" in notes
+    # "No prerequisites" can still mean "open only to first-year students", and
+    # Claude should say so instead of calling a restricted course open to all.
+    assert "open only to" in notes
+
+
+def test_student_without_prereqs_keeps_breadth_but_gets_no_prereq_filter(guard):
+    checked = guard.check("I have no prereqs done, what breadth 3 is good?")
+    assert checked.breadth_categories == {3}
+    assert checked.no_prereqs is False
+    assert checked.no_prereq_pool_size is None
+
+
+@pytest.mark.parametrize("message", [
+    "what can I take with no prereqs?",
+    "can I take a B3 with no prerequisites",
+    "is there a course I can take without prereqs",
+])
+def test_first_person_questions_about_prereq_free_courses_get_the_filter(guard, message):
+    # "I" appears, but the phrase describes the course ("with no prereqs"),
+    # not the student; these are the most common real phrasings.
+    assert guard.check(message).no_prereqs is True
+
+
+def test_waiver_question_about_a_named_course_is_not_a_no_prereq_filter(guard):
+    # "Without prereqs" next to a course code asks about skipping that course's
+    # prerequisites; filtering would hide the very course being asked about.
+    checked = guard.check("can I take ECO200 without prereqs?")
+    assert checked.no_prereqs is False
+
+
+def test_no_prereq_filter_alone_reports_the_catalog_count(guard):
+    checked = guard.check("any courses with no prerequisites?")
+    assert checked.breadth_categories is None
+    assert checked.no_prereqs is True
+    assert checked.no_prereq_pool_size == len(_filter_no_prereqs(courses))
+    # The rewriter treats any note containing "breadth" as "breadth handled";
+    # a breadth-free no-prereq note must not trip that and skip a needed rewrite.
+    assert not any("breadth" in note.lower() for note in checked.notes)
+
+
+def test_empty_no_prereq_pool_relaxes_the_filter_and_says_so(guard, monkeypatch):
+    # Real data always has some blank-prereq courses, so force an empty pool
+    # to exercise the relaxation branch.
+    monkeypatch.setattr("query_guard._filter_no_prereqs", lambda pool: [])
+    checked = guard.check("give me a B3 course with no prerequisites")
+    assert checked.no_prereqs is False
+    assert checked.breadth_categories == {3}  # the breadth filter survives
+    assert "dropped" in checked.advisor_notes()

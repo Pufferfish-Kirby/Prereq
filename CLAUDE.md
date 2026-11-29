@@ -186,7 +186,13 @@ myuoft/
 │   ├── main.py              # FastAPI app entry point, all routes live here for now
 │   ├── chat_db.py           # SQLite chat session management (init, create, list, messages)
 │   ├── reviews_db.py        # Course reviews database (save/get reviews)
-│   ├── scoring.py           # Course scoring, recommendation logic, and search by message
+│   ├── scoring.py           # Course model + loader, filters (breadth/year/no-prereq/term), search_courses / search_by_message
+│   ├── query_guard.py       # Checks each message before retrieval: code spelling, retired/unknown codes, breadth/year/no-prereq filters
+│   ├── query_rewriter.py    # Sonnet 5.5 step that interprets messages the guard can't parse (gated, re-verified against the catalog)
+│   ├── advisor_context.py   # Formats course/program blocks for the prompt + DATA_DICTIONARY (what blank fields etc. mean)
+│   ├── advisor_tools.py     # Claude tool-use loop: search_courses / get_course / get_program over the local data
+│   ├── program_data.py      # Program model + loader + program search
+│   ├── courses_all_enriched.json  # LIVE course data (3,206 records) — this is what scoring.py loads
 │   ├── embeddings.py        # Embedding generation and vector search
 │   ├── build_embeddings.py  # One-off script to build the embeddings index from courses.json
 │   ├── data_pulling.py      # Data loading utilities (reads courses.json into memory)
@@ -197,8 +203,8 @@ myuoft/
 │   │
 │   ├── app/
 │   │   └── data/                # Static scraped data (committed to repo)
-│   │       ├── courses.json     # All Arts & Science course records
 │   │       └── programs.json    # All Arts & Science program requirements
+│   │                            # (courses live in backend/courses_all_enriched.json, not here)
 │   │
 │   ├── scripts/
 │   │   ├── scrape_programs.py   # Scraper for program/degree requirements
@@ -240,7 +246,9 @@ myuoft/
 ## AI Integration Details
 
 ### Model Selection
-- **Conversational advising (chat):** `claude-haiku-5-5` at `effort: "medium"` — fast, cheap, good at dialogue.
+- **Conversational advising (chat):** `claude-haiku-5-5` at `effort: "high"` with a tool-use loop
+  (`advisor_tools.py`, max 4 tool rounds then a forced `tool_choice: none` answer). The static system
+  prompt (rules + data dictionary + tools section) is a cached block; per-request context goes after it.
   Haiku 5.5 always thinks (adaptive), so: read response text by block `type` (never `content[0]`),
   leave headroom in `max_tokens` for thinking, don't send `temperature`/`top_p`/`top_k` or assistant
   prefills (both 400), and check `stop_reason == "refusal"` (no server-side fallback on Haiku).

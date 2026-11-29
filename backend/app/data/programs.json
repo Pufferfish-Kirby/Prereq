@@ -5959,12 +5959,24 @@
           "ECO202Y1 OR ECO208Y1 OR ECO209Y1",
           "ECO220Y1 OR ECO227Y1 OR (STA237H1, STA238H1) OR (STA247H1, STA248H1) OR (STA257H1, STA261H1)"
         ],
+        "notes": []
+      },
+      "upper_years": {
+        "credits": null,
+        "heading": "Third and Higher Years (ECO Electives, 2.0 credits):",
+        "requirements": [
+          "1.5 credits from 300+ level ECO courses",
+          "At least a 0.5 credit 400-level ECO course"
+        ],
         "notes": [
           "Eligibility for all Economics programs is based, in part, on attaining a minimum grade in ECO101H1 and ECO102H1 (or ECO105Y1). Students are reminded that in order to achieve the required minimum grade in the above-mentioned courses, they may repeat a specific passed course only once as per Faculty regulations.",
           "Students in the Major program considering graduate studies in Economics are advised to take the more mathematical stream courses (ECO206Y1, ECO208Y1), and also some or all of the 300-level advanced micro, macro, and econometrics sequence (ECO325H1, ECO316H1 / ECO326H1, and ECO375H1).",
           "Students considering graduate studies in Economics are also encouraged to take more than the minimum amount and level of math. Students should especially consider MAT221H1 / MAT223H1 / MAT240H1 (Linear Algebra), (MAT235H1, MAT236H1)/ MAT235Y1 / MAT237Y1 (Multivariate Calculus), MAT246H1 (Abstract Mathematics), or even consider doing a Minor program in Mathematics.",
           "STA220H1 and STA255H1 are not accepted for the major.",
           "Students enrolled in this program cannot be simultaneously enrolled in any other Economics program or the Environmental Economics minor."
+        ],
+        "criteria": [
+          "At least a 0.5 credit 400-level ECO course"
         ]
       }
     }
@@ -5983,7 +5995,8 @@
         "credits": "2.0",
         "heading": "First Year (2.0 credits)",
         "requirements": [
-          "(ECO101H1 and ECO102H1) OR ECO105Y1 MAT133Y1 OR (MAT130H1 OR MAT135H1 and MAT136H1) OR (MAT148H1, MAT149H1) OR MAT137Y1 OR (MAT158H1, MAT159H1) OR MAT157Y1"
+          "(ECO101H1 and ECO102H1) OR ECO105Y1",
+          "MAT133Y1 OR (MAT130H1 OR MAT135H1 and MAT136H1) OR (MAT148H1, MAT149H1) OR MAT137Y1 OR (MAT158H1, MAT159H1) OR MAT157Y1"
         ],
         "notes": []
       },
@@ -5992,6 +6005,14 @@
         "heading": "Second Year (Core Courses, 1.0 credit)",
         "requirements": [
           "ECO200Y1 OR ECO204Y1 OR ECO206Y1"
+        ],
+        "notes": []
+      },
+      "upper_years": {
+        "credits": null,
+        "heading": "Third and Higher Years (ECO Electives, 1.0 credit)",
+        "requirements": [
+          "1.0 credit from 300+ level ECO courses"
         ],
         "notes": [
           "Students enrolled in this program cannot be simultaneously enrolled in any other Economics program or the Environmental Economics minor.",
@@ -6016,7 +6037,8 @@
         "heading": "First Year (2.0 credits)",
         "requirements": [
           "ECO101H1",
-          "ECO102H1 (MAT130H1 OR MAT135H1, MAT136H1) OR (MAT148H1, MAT149H1) OR MAT137Y1 OR (MAT158H1, MAT159H1) OR MAT157Y1"
+          "ECO102H1",
+          "(MAT130H1 OR MAT135H1, MAT136H1) OR (MAT148H1, MAT149H1) OR MAT137Y1 OR (MAT158H1, MAT159H1) OR MAT157Y1"
         ],
         "notes": [
           "Note: MAT133Y1 is not a suitable substitute for (MAT130H1 / MAT135H1, MAT136H1)/ (MAT148H1, MAT149H1)/ MAT137Y1 / (MAT158H1, MAT159H1)/ MAT157Y1"
@@ -6038,7 +6060,9 @@
         "requirements": [
           "ECO325H1",
           "ECO326H1",
-          "ECO375H1"
+          "ECO375H1",
+          "4.5 credits from 300-level or higher ECO courses",
+          "1.0 credit from 400-level ECO courses"
         ],
         "notes": [
           "A minimum of 70% is required in ECO101H1 and ECO102H1 to meet prerequisites for specialist-level intermediate ECO courses (ECO206Y1, ECO208Y1, ECO227Y1).",

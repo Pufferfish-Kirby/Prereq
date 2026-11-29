@@ -14,6 +14,7 @@ imports this module and shouldn't pay that cost.
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -70,6 +71,25 @@ def _detect_program_type(text: str) -> str | None:
     return None
 
 
+# Caps for scraped free text inside a year section. 800 (up from 150/200)
+# keeps whole sentences: at 150, 55 of 94 notes were cut mid-advice, and the
+# CS Specialist's integrative-activity course list was lost at 200. A cap
+# still exists because a few notes run past 2,000 chars.
+_SECTION_TEXT_CAP = 800
+
+
+def _clip(text: str, limit: int = _SECTION_TEXT_CAP) -> str:
+    """Cut text at a word boundary with an ellipsis, so a note never ends mid-word."""
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    last_space = cut.rfind(" ")
+    if last_space > limit * 0.5:
+        cut = cut[:last_space]
+    return cut.rstrip() + "…"
+
+
 def _format_year_section(section: dict) -> str:
     lines = []
     heading = section.get("heading", "Requirements")
@@ -94,41 +114,45 @@ def _format_year_section(section: dict) -> str:
             elif text:
                 lines.append(f"  - {text}")
 
+    # description: numbered items the scraper didn't split into requirements,
+    # e.g. the CS Specialist's "3. CSC369H1, CSC373H1". Placed right before
+    # the groups because it usually ends "selected from the following groups:".
+    description = (section.get("description") or "").strip()
+    if description:
+        lines.append(f"  {description}")
+
     # groups: Group A / B / C course selections
     for group in section.get("groups") or []:
         name = group.get("name", "Group")
         courses = group.get("courses", "")
         lines.append(f"  {name}: {courses}")
 
-    # criteria: selection rules (truncate each to 200 chars)
+    # criteria: selection rules for the groups above
     criteria = section.get("criteria") or []
     if criteria:
         lines.append("  Criteria:")
-        for c in criteria:
-            c = c.strip()
-            lines.append(f"    - {c[:200]}{'...' if len(c) > 200 else ''}")
+        for criterion in criteria:
+            lines.append(f"    - {_clip(criterion)}")
 
-    # integrative_activity (truncate to 200 chars)
-    ia = section.get("integrative_activity", "")
-    if ia:
-        ia = ia.strip()
-        lines.append(f"  Integrative activity: {ia[:200]}{'...' if len(ia) > 200 else ''}")
+    integrative_activity = (section.get("integrative_activity") or "").strip()
+    if integrative_activity:
+        lines.append(f"  Integrative activity: {_clip(integrative_activity)}")
 
-    # notes (truncate each to 150 chars)
     for note in section.get("notes") or []:
-        note = note.strip()
-        if note:
-            lines.append(f"  Note: {note[:150]}{'...' if len(note) > 150 else ''}")
+        if note.strip():
+            lines.append(f"  Note: {_clip(note)}")
 
     return "\n".join(lines)
 
 
-# Maps a year level to its completion_requirements JSON key. Years 3 and 4 are
-# intentionally absent — they fall back to "upper_years" (see
-# _course_codes_for_year), since programs usually lump 3rd/4th year together.
+# Maps a year level to its completion_requirements JSON key. About 10 programs
+# (Chemistry, Biochemistry, Cinema...) list third_year/fourth_year separately;
+# the rest lump them into "upper_years", which years 3-4 fall back to.
 _YEAR_SECTION_KEYS: dict[int, str] = {
     1: "first_year",
     2: "second_year",
+    3: "third_year",
+    4: "fourth_year",
 }
 
 
@@ -139,8 +163,9 @@ def _course_codes_for_year(comp: dict, year: int) -> list[str]:
     second year?" question from getting first/third/fourth year codes dumped
     into the prompt too (Program.course_codes covers the entire program).
 
-    Years 3 and 4 fall back to "upper_years" when they have no dedicated key,
-    since programs usually lump those two years together there. Years 1 and 2
+    Years 3 and 4 use their own third_year/fourth_year section when it exists,
+    and fall back to "upper_years" otherwise, since most programs lump those
+    two years together there. Years 1 and 2
     never fall back — a missing key means no such requirements, and falling
     back would wrongly pin upper-year courses onto a first/second year question.
     Returns an empty list when nothing matches.
@@ -220,9 +245,29 @@ class Program:
     # a single-year question doesn't pull in the whole program's codes. Years
     # with no requirements found simply aren't present as keys.
     year_course_codes: dict[int, list[str]] = field(default_factory=dict)
+    # Enrolment detail beyond the general paragraph: clarifying notes (24
+    # programs) and admission pathways (4 programs, e.g. CS's CMP1 route),
+    # each pathway a dict with heading, description and requirements.
+    enrolment_notes: list[str] = field(default_factory=list)
+    enrolment_pathways: list[dict[str, Any]] = field(default_factory=list)
 
     def get_program_code(self) -> str:
         return self.program_code
+
+    def enrolment_status(self) -> str:
+        """
+        Classify enrolment as "limited", "open", "suspended" or "not stated".
+
+        Suspension is checked first: those paragraphs never say open or
+        limited, and the old two-way check called them "open". Otherwise the
+        first "open/limited enrolment" phrase wins, because 11 open programs
+        later mention ASIP space being "more limited".
+        """
+        text = self.enrolment_general.lower()
+        if "suspended" in text:
+            return "suspended"
+        match = re.search(r"\b(limited|open) enrolment", text)
+        return match.group(1) if match else "not stated"
 
     def get_course_codes_for_year(self, year: int) -> list[str]:
         """Course codes for one year section only (empty list if none found)."""
@@ -288,6 +333,8 @@ def load_programs() -> list[Program]:
             course_codes=codes,
             asip=p.get("asip"),
             year_course_codes=year_codes,
+            enrolment_notes=enrol.get("notes") or [],
+            enrolment_pathways=enrol.get("pathways") or [],
         ))
 
     return programs
@@ -311,6 +358,8 @@ def search_programs_by_message(
     risk and so this module stays importable even before the embeddings index
     is built — the import is only needed at actual search time.
     """
+    import voyageai
+
     from embeddings import program_semantic_search
 
     program_type = _detect_program_type(message)
@@ -322,7 +371,87 @@ def search_programs_by_message(
 
     code_to_program = {p.program_code: p for p in programs}
     results: list[tuple[Program, float]] = []
-    for code, score in program_semantic_search(query, top_n=top_n, allowed_codes=allowed_codes):
+    try:
+        semantic_hits = program_semantic_search(query, top_n=top_n, allowed_codes=allowed_codes)
+    except (voyageai.error.VoyageError, FileNotFoundError):
+        # Voyage outage/timeout or index missing: program names are distinctive enough
+        # ("Computer Science Major") that a name match is still a good answer,
+        # and far better than giving the advisor no requirements at all.
+        candidates = [p for p in programs if allowed_codes is None or p.program_code in allowed_codes]
+        return keyword_match_programs(message, candidates, top_n=top_n)
+    for code, score in semantic_hits:
         if code in code_to_program:
             results.append((code_to_program[code], score))
     return results
+
+
+# Short forms students type for program subjects. Only expanded for name
+# matching, so "CS major" can find "Computer Science Major".
+_PROGRAM_ABBREVIATIONS: dict[str, str] = {
+    "cs": "computer science", "compsci": "computer science", "stats": "statistics",
+    "stat": "statistics", "econ": "economics", "eco": "economics", "psych": "psychology",
+    "psy": "psychology", "bio": "biology", "chem": "chemistry", "phys": "physics",
+    "math": "mathematics", "maths": "mathematics", "phil": "philosophy", "poli": "political",
+    "polisci": "political science", "anthro": "anthropology", "soc": "sociology",
+    "ling": "linguistics", "neuro": "neuroscience", "cogsci": "cognitive science",
+    "ds": "data science", "env": "environmental", "hist": "history",
+    "lit": "literature", "ir": "international relations",
+}
+# Words already captured by type detection or present in nearly every name.
+_PROGRAM_NAME_NOISE = frozenset({
+    "major", "minor", "specialist", "certificate", "focus", "arts", "science",
+    "and", "of", "the", "in", "bcom",
+})
+
+
+def _program_name_tokens(name: str) -> list[str]:
+    """Content words of a program name, minus the "(Arts Program)" stream suffix."""
+    name = re.sub(r"\((?:arts|science)\s+program\)", " ", name, flags=re.IGNORECASE)
+    return [t for t in re.findall(r"[a-z]+", name.lower()) if t not in _PROGRAM_NAME_NOISE]
+
+
+def keyword_match_programs(
+    message: str, programs: list[Program], top_n: int = 3
+) -> list[tuple[Program, float]]:
+    """
+    Rank programs by overlap between the message and program names, no embeddings.
+
+    Rare name words count more (IDF weighting), so "neuroscience" beats a
+    generic word like "studies" that appears in dozens of names. Programs with
+    no overlap are never returned, so a non-program message gets nothing.
+    """
+    query_tokens: list[str] = []
+    # Tokenized here rather than via _strip_program_filler, which returns the
+    # raw message when every word is filler; that would leak "should" etc. back in.
+    for token in re.findall(r"[a-z]+", message.lower()):
+        if token not in _PROGRAM_STOP_WORDS:
+            query_tokens.extend(_PROGRAM_ABBREVIATIONS.get(token, token).split())
+    query_tokens = [t for t in query_tokens if t not in _PROGRAM_NAME_NOISE]
+    if not query_tokens or not programs:
+        return []
+
+    name_tokens = {p.program_code: set(_program_name_tokens(p.name)) for p in programs}
+    document_frequency: dict[str, int] = {}
+    for tokens in name_tokens.values():
+        for token in tokens:
+            document_frequency[token] = document_frequency.get(token, 0) + 1
+
+    def _matches(query_token: str, tokens: set[str]) -> bool:
+        # Prefix match (4+ letters) so "economic" finds "economics".
+        return query_token in tokens or (
+            len(query_token) >= 4 and any(t.startswith(query_token) for t in tokens)
+        )
+
+    scored: list[tuple[Program, float]] = []
+    for program in programs:
+        tokens = name_tokens[program.program_code]
+        score = sum(
+            math.log(1 + len(programs) / document_frequency.get(qt, 1))
+            for qt in set(query_tokens) if _matches(qt, tokens)
+        )
+        if score > 0:
+            scored.append((program, score))
+    # Ties go to the shorter name: "Economics Major" over "Economics and
+    # Mathematics Major" when the student only said "economics".
+    scored.sort(key=lambda entry: (-entry[1], len(entry[0].name), entry[0].program_code))
+    return scored[:top_n]
