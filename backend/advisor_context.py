@@ -30,7 +30,10 @@ DATA_DICTIONARY = """DATA DICTIONARY — how to read the course and program cont
   advanced; the level alone doesn't bar anyone, but first-years should be
   careful above 100-level), H = half course (0.5 credit) or Y = full course
   (1.0 credit), then a campus digit (1 = St. George). Our data covers St. George
-  only. A few codes end in 0 instead (e.g. CSC396Y0); our data doesn't say what
+  only. Codes ending in 5 are UTM (Mississauga) courses and codes ending in 3
+  are UTSC (Scarborough) courses (UTSC levels are letters, e.g. CSCB63H3). In
+  prerequisite and exclusion lists they are the other campuses' versions, not
+  older versions of the course. A few codes end in 0 instead (e.g. CSC396Y0); our data doesn't say what
   that digit means, so don't explain it, but if a program lists one it counts
   for that program. 0xx numbers (e.g. CSC099Y1, IFP020Y1) are learning
   communities and foundation courses, not regular subject courses.

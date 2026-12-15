@@ -77,7 +77,9 @@ _MESSAGES = [{"role": "user", "content": "Tell me about CSC108."}]
 def test_tool_schemas_are_strict_and_list_every_property_as_required():
     # Strict mode rejects a schema whose optional fields aren't in `required`,
     # so optional params must be nullable *and* required.
-    assert [tool["name"] for tool in TOOLS] == ["search_courses", "get_course", "get_program"]
+    assert [tool["name"] for tool in TOOLS] == [
+        "search_courses", "get_course", "get_program", "check_prereqs", "program_progress",
+    ]
     for tool in TOOLS:
         schema = tool["input_schema"]
         assert tool["strict"] is True

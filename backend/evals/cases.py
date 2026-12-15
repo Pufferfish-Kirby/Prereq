@@ -164,6 +164,57 @@ CASES: list[EvalCase] = [
         must_mention=["PSY100H1"],
         rubric=["Recommends PSY100H1, Introductory Psychology, the 100-level psychology course."],
     ),
+    # Prerequisite and program checks: the answers come from code (check_prereqs /
+    # program_progress), so these are graded against what the real data produces.
+    EvalCase(
+        id="G16", category="grounding",
+        question="I did ECO101 (70%) and ECO102 (65%) and MAT135 + MAT136, can I take ECO200Y1?",
+        reference_codes=["ECO200Y1", "ECO101H1", "ECO102H1", "MAT135H1", "MAT136H1"],
+        rubric=[
+            "Says yes: ECO101H1 and ECO102H1 meet the 63% minimum and MAT135H1 + MAT136H1 meet the math requirement.",
+            "Does not invent a further prerequisite or ask for more information before answering.",
+        ],
+    ),
+    EvalCase(
+        id="G17", category="grounding",
+        question="I took CSC148 and MAT223, can I take CSC263?",
+        reference_codes=["CSC263H1", "CSC236H1", "CSC240H1"],
+        must_mention=["CSC(236|240)H1"],
+        rubric=[
+            "Says no: CSC263H1 also needs CSC236H1 or CSC240H1, which the student hasn't taken.",
+            "Also says a statistics course (STA237H1, STA247H1, STA255H1 or STA257H1) is still missing.",
+        ],
+    ),
+    EvalCase(
+        id="G18", category="grounding",
+        question="I got 60% in ECO101, 65% in ECO102 and 72% in MAT133. Can I take ECO200Y1?",
+        reference_codes=["ECO200Y1", "ECO101H1"],
+        rubric=[
+            "Says no, or not as things stand: 60% in ECO101H1 is below the 63% minimum.",
+            "Says the fix is to retake ECO101H1 for at least 63% (or meet ECO105Y1's 80% minimum).",
+        ],
+    ),
+    EvalCase(
+        id="G19", category="grounding",
+        question="I took ECO101, ECO102 and MAT133 - can I take ECO200Y1?",
+        reference_codes=["ECO200Y1", "ECO101H1"],
+        rubric=[
+            "Does not claim a definite yes or no: ECO200Y1 needs a minimum grade in ECO101H1 and ECO102H1 "
+            "(63%) and the student gave no grades.",
+            "Asks for the grades, or says the answer depends on them.",
+        ],
+    ),
+    EvalCase(
+        id="G20", category="grounding",
+        question="I've done ECO101, ECO102, MAT133 and ECO200Y1. What do I still need for the Economics minor?",
+        reference_programs=["ASMIN1478"],
+        reference_codes=["ECO200Y1"],
+        rubric=[
+            "Says the only requirement left is 1.0 credit from 300+ level ECO courses.",
+            "Treats the first-year (ECO101H1 + ECO102H1, MAT133Y1) and second-year (ECO200Y1) requirements as done.",
+            "Does not invent other required courses.",
+        ],
+    ),
     # -- Constraints: results must obey the student's filters --
     EvalCase(
         id="C1", category="constraints",

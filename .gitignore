@@ -259,3 +259,6 @@ backend/myuoft.db
 backend/evals/results/
 # Local git worktrees for parallel agent work
 .worktrees/
+
+# Offline requirements-parse job: Batches API id (resumable state)
+backend/.parse_requirements_batch.json

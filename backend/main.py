@@ -9,7 +9,8 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
-from typing import Literal
+from collections.abc import Callable
+from typing import Literal, TypeVar
 
 from pydantic import BaseModel, Field, field_validator
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,6 +23,7 @@ from query_guard import CheckedQuery, QueryGuard
 import query_rewriter
 import advisor_tools
 from advisor_tools import AdvisorResult, CatalogData
+from requirements_data import load_prereq_entries, load_program_requirements
 
 # Load ANTHROPIC_API_KEY from .env so we never hardcode secrets in source.
 load_dotenv()
@@ -253,6 +255,23 @@ so a gap in the sample is something to look up, not something to report:
   looks incomplete or cut off, call get_program.
 - When the student wants more options or different filters than the sample
   shows (another breadth, term or level, "any others?"), call search_courses.
+- When the student lists courses they have completed and asks whether they
+  can take a course, or what they are missing for it, call check_prereqs with
+  the course and every completed course (their percentage grade where they
+  gave one, otherwise null). Do not work out that answer from the prerequisite
+  text yourself. Questions that don't depend on what the student has taken
+  ("what are the prerequisites?", "is there an alternative to X?") are answered
+  from the course block, without this tool.
+- When the student lists courses they have completed and asks what they still
+  need for a program, or how far along they are, call program_progress with the
+  program and every completed course. Do not tally requirements yourself. Other
+  program questions (admission, what the program involves, whether it can be
+  combined with another) are answered from the program context, without it.
+- Report what these two tools return and never recompute it: give the verdict,
+  name the courses that satisfy or are missing, and pass on every "Also check
+  yourself" note. If the verdict is UNKNOWN, say what information is missing
+  (usually a grade) and ask for it. Call each once, with everything the
+  student has told you, because tool rounds are limited.
 - When the context already answers the question fully, answer straight from it.
 - Never cite a course code that isn't in the context or in a tool result.
 - Credit weight comes from the code: an H course is 0.5 credit and a Y course
@@ -378,6 +397,18 @@ _CODE_TO_COURSE: dict[str, Course] = {c.get_course_code(): c for c in course_cat
 # before retrieval runs. Built once so its catalog indexes aren't rebuilt per request.
 query_guard = QueryGuard(course_catalog)
 
+_T = TypeVar("_T")
+
+
+def _load_optional(loader: Callable[[], _T], label: str) -> _T | None:
+    """Run a data loader; a missing or corrupt file means 'no data' (tools report it), never a failed startup."""
+    try:
+        return loader()
+    except Exception:
+        logger.exception("Could not load %s; the matching advisor tool will report it as unavailable", label)
+        return None
+
+
 # What the advisor's lookup tools read. Bundled here and passed in, because
 # advisor_tools can't import main (main imports it) without a circular import.
 _ADVISOR_DATA = CatalogData(
@@ -385,6 +416,9 @@ _ADVISOR_DATA = CatalogData(
     code_to_course=_CODE_TO_COURSE,
     guard=query_guard,
     programs=program_catalog,
+    # Built offline by scripts/parse_requirements.py and committed like programs.json.
+    prereq_entries=_load_optional(load_prereq_entries, "structured prerequisites"),
+    program_requirements=_load_optional(load_program_requirements, "structured program requirements"),
 )
 
 

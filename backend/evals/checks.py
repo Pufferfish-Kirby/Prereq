@@ -151,6 +151,14 @@ def check_recommendations_satisfy(
     if not codes:
         return CheckResult("recommendations", False, "no recommended courses found")
     bad = [code for code in codes if not course_satisfies(code_to_course[code], constraints)]
+    # A code quoted from another mentioned course's prereq/exclusion text ("LIN200H1
+    # excludes LIN101H1") is a reference, not a pick. The catalog text decides,
+    # not wording heuristics, so a bad code nobody quotes still fails.
+    quoted = {
+        code for code in bad
+        if any(code in known_codes([code_to_course[other]]) for other in codes if other != code)
+    }
+    bad = [code for code in bad if code not in quoted]
     if bad:
         return CheckResult("recommendations", False, f"violate constraints: {', '.join(bad)}")
     return CheckResult("recommendations", True)

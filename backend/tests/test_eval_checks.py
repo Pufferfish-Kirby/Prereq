@@ -115,6 +115,24 @@ def test_recommendations_skip_unverifiable_codes() -> None:
     assert check_recommendations_satisfy("ECO101H1 and CSC236H5", CODE_TO_COURSE, constraints).passed
 
 
+def test_recommendations_skip_codes_quoted_from_another_courses_data() -> None:
+    # Real C3 answer: LIN101H1 is only named as LIN200H1's exclusion, not
+    # recommended, so failing the BR2 + Winter constraints must not count.
+    constraints = Constraints(breadth={2}, term="Winter")
+    answer = "**LIN200H1, Introduction to Language**: no prerequisites. It excludes LIN100Y1, LIN101H1, and LIN102H1."
+    assert not course_satisfies(CODE_TO_COURSE["LIN101H1"], constraints)
+    assert check_recommendations_satisfy(answer, CODE_TO_COURSE, constraints).passed
+
+
+def test_recommendations_still_fail_a_bad_code_nobody_references() -> None:
+    # Edge case: the exemption needs another mentioned course to quote the code.
+    # CSC263H1 on its own is still a recommendation that breaks the constraints.
+    constraints = Constraints(breadth={2}, term="Winter")
+    result = check_recommendations_satisfy("Try LIN200H1 or CSC263H1.", CODE_TO_COURSE, constraints)
+    assert result.passed is False
+    assert "CSC263H1" in result.detail
+
+
 def test_recommendations_require_at_least_one() -> None:
     # An answer that names no course must not pass vacuously.
     assert check_recommendations_satisfy("no courses fit", CODE_TO_COURSE, Constraints()).passed is False

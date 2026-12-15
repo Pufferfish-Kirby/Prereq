@@ -190,7 +190,8 @@ myuoft/
 │   ├── query_guard.py       # Checks each message before retrieval: code spelling, retired/unknown codes, breadth/year/no-prereq filters
 │   ├── query_rewriter.py    # Haiku 5.5 (effort low) query planner: runs on every message except pure code lookups, maps casual wording to a topic phrase + year/breadth, re-verified against the catalog
 │   ├── advisor_context.py   # Formats course/program blocks for the prompt + DATA_DICTIONARY (what blank fields etc. mean)
-│   ├── advisor_tools.py     # Claude tool-use loop: search_courses / get_course / get_program over the local data
+│   ├── advisor_tools.py     # Claude tool-use loop: search_courses / get_course / get_program / check_prereqs / program_progress over the local data
+│   ├── requirements_data.py # Structured prereq trees + program rules: schema, validator (no invented codes/grades), 3-valued MET/NOT MET/UNKNOWN checker
 │   ├── program_data.py      # Program model + loader + program search
 │   ├── courses_all_enriched.json  # LIVE course data (3,206 records) — this is what scoring.py loads
 │   ├── embeddings.py        # Embedding generation and vector search
@@ -203,13 +204,16 @@ myuoft/
 │   │
 │   ├── app/
 │   │   └── data/                # Static scraped data (committed to repo)
-│   │       └── programs.json    # All Arts & Science program requirements
+│   │       ├── programs.json    # All Arts & Science program requirements
+│   │       ├── prereq_trees.json                     # Parsed prerequisite trees (built by scripts/parse_requirements.py)
+│   │       └── program_requirements_structured.json  # Parsed program rules (same script)
 │   │                            # (courses live in backend/courses_all_enriched.json, not here)
 │   │
 │   ├── scripts/
 │   │   ├── scrape_programs.py   # Scraper for program/degree requirements
 │   │   ├── enrich_courses.py    # Enriches a batch of courses with AI-generated tags
-│   │   └── enrich_all_courses.py  # Runs enrichment across the full catalog
+│   │   ├── enrich_all_courses.py  # Runs enrichment across the full catalog
+│   │   └── parse_requirements.py  # One-off Sonnet 5.5 Batches parse of prereq/program text (--pilot N / --submit / --collect); rerun after a re-scrape
 │   │
 │   ├── venv/                    # Python virtual environment (not committed)
 │   └── requirements.txt
