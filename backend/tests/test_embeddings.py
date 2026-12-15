@@ -93,6 +93,44 @@ def test_semantic_search_masks_out_disallowed_codes(monkeypatch):
     assert [code for code, _ in results] == ["CSC108H1"]
 
 
+def test_semantic_search_drops_excluded_codes_even_without_an_allow_list(monkeypatch):
+    # excluded_codes is how hidden courses (ROP shells, bridging courses) are
+    # kept out. It must work with allowed_codes=None, because None there means
+    # "no filter" and merging the two would change the fallback's behaviour.
+    test_vectors = np.array([
+        [0.0, 1.0, 0.0],  # CSC299H1 — best match, but excluded
+        [0.1, 0.9, 0.0],  # MAT137H1
+        [1.0, 0.0, 0.0],  # PHY131H1
+    ])
+    test_codes = ["CSC299H1", "MAT137H1", "PHY131H1"]
+    monkeypatch.setattr(embeddings, "_load_index", lambda: (test_vectors, test_codes))
+
+    with patch.object(
+        voyageai.Client, "embed", return_value=_stub_embeddings([[0.0, 1.0, 0.0]])
+    ):
+        results = embeddings.semantic_search("research", top_n=3, excluded_codes={"CSC299H1"})
+
+    # Dropped entirely, not just ranked last, so it can't backfill a short list.
+    assert [code for code, _ in results] == ["MAT137H1", "PHY131H1"]
+
+
+def test_semantic_search_applies_allow_and_exclude_lists_together(monkeypatch):
+    test_vectors = np.array([[1.0, 0.0], [0.9, 0.1], [0.0, 1.0]])
+    test_codes = ["ECO101H1", "ECO295H1", "SOC100H1"]
+    monkeypatch.setattr(embeddings, "_load_index", lambda: (test_vectors, test_codes))
+
+    with patch.object(
+        voyageai.Client, "embed", return_value=_stub_embeddings([[1.0, 0.0]])
+    ):
+        results = embeddings.semantic_search(
+            "economics", top_n=3,
+            allowed_codes={"ECO101H1", "ECO295H1"}, excluded_codes={"ECO295H1"},
+        )
+
+    # A code that is both allowed and excluded stays out: exclusion wins.
+    assert [code for code, _ in results] == ["ECO101H1"]
+
+
 def test_program_semantic_search_ranks_by_similarity_to_mocked_query_embedding(monkeypatch):
     test_vectors = np.array([
         [1.0, 0.0],  # Computer Science Specialist
@@ -133,3 +171,10 @@ def test_program_semantic_search_masks_out_disallowed_codes(monkeypatch):
         )
 
     assert [code for code, _ in results] == ["ASSPE1689"]
+
+
+def test_voyage_client_is_built_with_a_timeout(monkeypatch):
+    # The SDK default is no timeout, so a hung Voyage request would hang /chat.
+    monkeypatch.setattr(embeddings, "_client", None)
+    client = embeddings.get_client()
+    assert client._params["request_timeout"] == embeddings._TIMEOUT_SECONDS == 5.0

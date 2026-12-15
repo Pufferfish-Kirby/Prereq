@@ -11,6 +11,26 @@ const FEEDBACK_FORM_URL = 'https://docs.google.com/forms/d/e/1FAIpQLSeV9gY2k3tNV
 // dev works with zero setup.
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 
+// Read FastAPI and rate-limit messages so students see how to recover.
+// A status-only fallback also handles non-JSON proxy errors and empty bodies.
+async function readErrorMessage(res) {
+  const fallback = `Server error: ${res.status}`
+  try {
+    const body = await res.json()
+    if (typeof body?.detail === 'string') return body.detail
+    if (Array.isArray(body?.detail)) {
+      const messages = body.detail
+        .map(item => item?.msg)
+        .filter(msg => typeof msg === 'string' && msg.trim())
+      if (messages.length) return messages.join('; ')
+    }
+    if (typeof body?.error === 'string') return body.error
+    return fallback
+  } catch {
+    return fallback
+  }
+}
+
 // Gives each browser a stable anonymous id (a UUID cached in localStorage),
 // sent as the X-Device-Id header so the backend can keep chat history private
 // per visitor. Used instead of real accounts because Phase 1 has no login yet.
@@ -186,6 +206,7 @@ function App() {
   const [reviewLookupCode, setReviewLookupCode] = useState('')
   const [reviewResults, setReviewResults] = useState(null)
   const [reviewLookupLoading, setReviewLookupLoading] = useState(false)
+  const [reviewLookupError, setReviewLookupError] = useState(null)
 
   // Ref to the bottom of the message list — we scroll to it after each new message
   // so the user always sees the latest response without manually scrolling.
@@ -232,7 +253,7 @@ function App() {
       const res = await fetch(`${API_URL}/chats/${session.id}/messages`, {
         headers: { 'X-Device-Id': DEVICE_ID },
       })
-      if (!res.ok) throw new Error(`Server error: ${res.status}`)
+      if (!res.ok) throw new Error(await readErrorMessage(res))
       const msgs = await res.json()
       setCurrentSessionId(session.id)
       setMessages(msgs)
@@ -256,7 +277,7 @@ function App() {
         edit_message_id: editMessageId,
       }),
     })
-    if (!response.ok) throw new Error(`Server error: ${response.status}`)
+    if (!response.ok) throw new Error(await readErrorMessage(response))
     return response.json()
   }
 
@@ -275,12 +296,12 @@ function App() {
           method: 'POST',
           headers: { 'X-Device-Id': DEVICE_ID },
         })
-        if (!res.ok) throw new Error()
+        if (!res.ok) throw new Error(await readErrorMessage(res))
         const session = await res.json()
         sessionId = session.id
         setCurrentSessionId(session.id)
-      } catch {
-        setChatError('Could not create chat session. Try again.')
+      } catch (err) {
+        setChatError(`Could not create chat session: ${err.message}`)
         return
       }
     }
@@ -381,8 +402,7 @@ function App() {
       })
 
       if (!response.ok) {
-        // Surface the HTTP error text so it's visible during development
-        throw new Error(`Server error: ${response.status}`)
+        throw new Error(await readErrorMessage(response))
       }
 
       const data = await response.json()
@@ -410,7 +430,7 @@ function App() {
           review_text: reviewText,
         }),
       })
-      if (!res.ok) throw new Error(`Server error: ${res.status}`)
+      if (!res.ok) throw new Error(await readErrorMessage(res))
       setReviewSubmitMsg('Review submitted!')
       setReviewCourseCode('')
       setReviewRating(5)
@@ -427,12 +447,13 @@ function App() {
     if (!reviewLookupCode.trim()) return
     setReviewLookupLoading(true)
     setReviewResults(null)
+    setReviewLookupError(null)
     try {
       const res = await fetch(`${API_URL}/reviews/${reviewLookupCode.trim().toUpperCase()}`)
-      if (!res.ok) throw new Error(`Server error: ${res.status}`)
+      if (!res.ok) throw new Error(await readErrorMessage(res))
       setReviewResults(await res.json())
     } catch (err) {
-      setReviewResults([])
+      setReviewLookupError(err.message)
     } finally {
       setReviewLookupLoading(false)
     }
@@ -1189,6 +1210,7 @@ function App() {
               </form>
 
               {reviewLookupLoading && <p className="text-white/60 text-sm italic">Loading...</p>}
+              {reviewLookupError && <p role="alert" className="text-red-300 text-sm">{reviewLookupError}</p>}
 
               {reviewResults && reviewResults.length === 0 && (
                 <p className="text-white/40 text-sm italic">No reviews yet for this course.</p>

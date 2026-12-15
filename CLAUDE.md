@@ -14,7 +14,7 @@ Prereq is an AI-powered course planning tool that helps University of Toronto st
 - **Frontend:** React with TypeScript (Vite)
 - **Backend:** Python with FastAPI
 - **Database:** SQLite (via SQLAlchemy ORM)
-- **AI:** Anthropic Claude API (claude-sonnet-4-6) for conversational course advising
+- **AI:** Anthropic Claude API (claude-haiku-5-5) for conversational course advising
 - **Styling:** Tailwind CSS
 
 ### Live Deployment (Beta)
@@ -186,7 +186,14 @@ myuoft/
 │   ├── main.py              # FastAPI app entry point, all routes live here for now
 │   ├── chat_db.py           # SQLite chat session management (init, create, list, messages)
 │   ├── reviews_db.py        # Course reviews database (save/get reviews)
-│   ├── scoring.py           # Course scoring, recommendation logic, and search by message
+│   ├── scoring.py           # Course model + loader, filters (breadth/year/no-prereq/term), search_courses / search_by_message
+│   ├── query_guard.py       # Checks each message before retrieval: code spelling, retired/unknown codes, breadth/year/no-prereq filters
+│   ├── query_rewriter.py    # Haiku 5.5 (effort low) query planner: runs on every message except pure code lookups, maps casual wording to a topic phrase + year/breadth, re-verified against the catalog
+│   ├── advisor_context.py   # Formats course/program blocks for the prompt + DATA_DICTIONARY (what blank fields etc. mean)
+│   ├── advisor_tools.py     # Claude tool-use loop: search_courses / get_course / get_program / check_prereqs / program_progress over the local data
+│   ├── requirements_data.py # Structured prereq trees + program rules: schema, validator (no invented codes/grades), 3-valued MET/NOT MET/UNKNOWN checker
+│   ├── program_data.py      # Program model + loader + program search
+│   ├── courses_all_enriched.json  # LIVE course data (3,206 records) — this is what scoring.py loads
 │   ├── embeddings.py        # Embedding generation and vector search
 │   ├── build_embeddings.py  # One-off script to build the embeddings index from courses.json
 │   ├── data_pulling.py      # Data loading utilities (reads courses.json into memory)
@@ -197,13 +204,16 @@ myuoft/
 │   │
 │   ├── app/
 │   │   └── data/                # Static scraped data (committed to repo)
-│   │       ├── courses.json     # All Arts & Science course records
-│   │       └── programs.json    # All Arts & Science program requirements
+│   │       ├── programs.json    # All Arts & Science program requirements
+│   │       ├── prereq_trees.json                     # Parsed prerequisite trees (built by scripts/parse_requirements.py)
+│   │       └── program_requirements_structured.json  # Parsed program rules (same script)
+│   │                            # (courses live in backend/courses_all_enriched.json, not here)
 │   │
 │   ├── scripts/
 │   │   ├── scrape_programs.py   # Scraper for program/degree requirements
 │   │   ├── enrich_courses.py    # Enriches a batch of courses with AI-generated tags
-│   │   └── enrich_all_courses.py  # Runs enrichment across the full catalog
+│   │   ├── enrich_all_courses.py  # Runs enrichment across the full catalog
+│   │   └── parse_requirements.py  # One-off Sonnet 5.5 Batches parse of prereq/program text (--pilot N / --submit / --collect); rerun after a re-scrape
 │   │
 │   ├── venv/                    # Python virtual environment (not committed)
 │   └── requirements.txt
@@ -240,8 +250,18 @@ myuoft/
 ## AI Integration Details
 
 ### Model Selection
-- **Conversational advising (chat):** `claude-sonnet-4-6` — fast, cheap, good at dialogue
-- **Complex plan generation:** `claude-sonnet-4-6` with extended system prompt — for generating multi-year plans with constraint satisfaction
+- **Conversational advising (chat):** `claude-haiku-5-5` at `effort: "high"` with a tool-use loop
+  (`advisor_tools.py`, max 4 tool rounds then a forced `tool_choice: none` answer). The static system
+  prompt (rules + data dictionary + tools section) is a cached block; per-request context goes after it.
+  `scripts/eval_advisor.py` runs the case set in `evals/cases.py`: hard checks plus an LLM judge
+  (`claude-opus-5-5`, structured outputs) on each rubric, with pass^k over `--reps`. Results go to
+  `backend/evals/results/` (gitignored).
+  Haiku 5.5 always thinks (adaptive), so: read response text by block `type` (never `content[0]`),
+  leave headroom in `max_tokens` for thinking, don't send `temperature`/`top_p`/`top_k` or assistant
+  prefills (both 400), and check `stop_reason == "refusal"` (no server-side fallback on Haiku).
+- **Query planner (pre-retrieval):** `claude-haiku-5-5` at `effort: "low"` (`query_rewriter.py`), overridable via
+  `QUERY_REWRITER_MODEL` / `QUERY_REWRITER_EFFORT`. Chosen over Sonnet 5.5 because retrieval-eval recall was equal and it is cheaper.
+- **Complex plan generation:** start with `claude-haiku-5-5` at `effort: "high"`; move to `claude-sonnet-5-5` only if evals show Haiku can't handle the constraint satisfaction
 - **Embeddings for course search:** Use `voyage-3` or OpenAI `text-embedding-3-small` to embed course descriptions, then store in SQLite (Phase 1) or pgvector (Phase 2)
 
 ### System Prompt Strategy
@@ -347,6 +367,15 @@ python build_embeddings.py
 cd backend
 python scripts/scrape_programs.py
 python scripts/enrich_all_courses.py
+
+# Advisor evals (real API calls; --no-judge skips the Opus judge)
+cd backend
+python scripts/eval_advisor.py                  # all cases
+python scripts/eval_advisor.py --only G3        # one case id
+python scripts/eval_advisor.py --category safety --reps 3
+python scripts/eval_advisor.py --no-judge --no-tools --model claude-sonnet-5-5
+python scripts/eval_advisor.py --question "..."  # ad-hoc, generic checks only
+python scripts/eval_retrieval.py                # retrieval evals
 
 # Tests
 cd backend
