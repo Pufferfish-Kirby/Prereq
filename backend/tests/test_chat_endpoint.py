@@ -354,7 +354,7 @@ def test_gated_message_runs_rewrite_then_advisor_on_the_original_message(client,
     assert response.status_code == 200
     assert response.json()["response"] == "Here's how."
     rewrite_call, advisor_call = fake.messages.create.call_args_list
-    assert rewrite_call.kwargs["model"] == "claude-sonnet-5-5"
+    assert rewrite_call.kwargs["model"] == "claude-haiku-5-5"
     assert advisor_call.kwargs["model"] == "claude-haiku-5-5"  # advisor model unchanged
     # The advisor still sees exactly what the student typed.
     assert advisor_call.kwargs["messages"][-1] == {"role": "user", "content": message}
@@ -365,6 +365,44 @@ def test_gated_message_runs_rewrite_then_advisor_on_the_original_message(client,
     # The verified code rides on the merged CheckedQuery handed to the course
     # context builder, which pulls in checked.retrieval_codes() itself.
     assert "CSC148H1" in build.call_args.kwargs["checked"].retrieval_codes()
+
+
+def test_casual_level_wording_runs_planner_and_searches_year_one(client, monkeypatch):
+    # "intro" isn't read by the guard's regexes; the planner supplies year 1 and
+    # a topic phrase, and retrieval must use both (the R8 retrieval-eval failure).
+    monkeypatch.setenv("QUERY_REWRITER_ENABLED", "1")
+    fake = _fake_claude(
+        _rewrite_reply(search_query="introduction to philosophy", year=1, course_codes=[]),
+        _claude_reply("Try PHL100Y1."),
+    )
+    with patch.object(main, "claude_client", fake), \
+         patch("main.search_by_message", return_value=[]) as search:
+        response = _post_chat(client, message="intro philosophy")
+
+    assert response.status_code == 200
+    assert fake.messages.create.call_count == 2
+    assert search.call_args.args[0] == "introduction to philosophy"
+    assert search.call_args.kwargs["year"] == 1
+    # An ordinary parse adds no "unverified interpretation" note for the advisor.
+    assert "INTERPRETATION" not in _system_text(fake.messages.create.call_args_list[-1].kwargs)
+
+
+def test_program_lookup_uses_the_guards_text_not_the_planners_topic_phrase(client, monkeypatch):
+    # Regression (retrieval case R9): the planner's topic phrase dropped words like
+    # "specialist" that program matching needs, so programs and their year-N
+    # course codes were lost. Programs must keep matching on the guard's own text.
+    monkeypatch.setenv("QUERY_REWRITER_ENABLED", "1")
+    message = "what do I need for second year CS specialist"
+    fake = _fake_claude(
+        _rewrite_reply(search_query="second year computer science courses", year=2),
+        _claude_reply("ok"),
+    )
+    with patch.object(main, "claude_client", fake), \
+         patch("main.search_by_message", return_value=[]), \
+         patch("main._build_program_context", return_value=("", [])) as programs:
+        _post_chat(client, message=message)
+
+    assert programs.call_args.args[0] == main.query_guard.check(message).search_text
 
 
 def test_clear_message_never_calls_the_rewriter(client, monkeypatch):

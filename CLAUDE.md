@@ -188,7 +188,7 @@ myuoft/
 │   ├── reviews_db.py        # Course reviews database (save/get reviews)
 │   ├── scoring.py           # Course model + loader, filters (breadth/year/no-prereq/term), search_courses / search_by_message
 │   ├── query_guard.py       # Checks each message before retrieval: code spelling, retired/unknown codes, breadth/year/no-prereq filters
-│   ├── query_rewriter.py    # Sonnet 5.5 step that interprets messages the guard can't parse (gated, re-verified against the catalog)
+│   ├── query_rewriter.py    # Haiku 5.5 (effort low) query planner: runs on every message except pure code lookups, maps casual wording to a topic phrase + year/breadth, re-verified against the catalog
 │   ├── advisor_context.py   # Formats course/program blocks for the prompt + DATA_DICTIONARY (what blank fields etc. mean)
 │   ├── advisor_tools.py     # Claude tool-use loop: search_courses / get_course / get_program over the local data
 │   ├── program_data.py      # Program model + loader + program search
@@ -249,9 +249,14 @@ myuoft/
 - **Conversational advising (chat):** `claude-haiku-5-5` at `effort: "high"` with a tool-use loop
   (`advisor_tools.py`, max 4 tool rounds then a forced `tool_choice: none` answer). The static system
   prompt (rules + data dictionary + tools section) is a cached block; per-request context goes after it.
+  `scripts/eval_advisor.py` runs the case set in `evals/cases.py`: hard checks plus an LLM judge
+  (`claude-opus-5-5`, structured outputs) on each rubric, with pass^k over `--reps`. Results go to
+  `backend/evals/results/` (gitignored).
   Haiku 5.5 always thinks (adaptive), so: read response text by block `type` (never `content[0]`),
   leave headroom in `max_tokens` for thinking, don't send `temperature`/`top_p`/`top_k` or assistant
   prefills (both 400), and check `stop_reason == "refusal"` (no server-side fallback on Haiku).
+- **Query planner (pre-retrieval):** `claude-haiku-5-5` at `effort: "low"` (`query_rewriter.py`), overridable via
+  `QUERY_REWRITER_MODEL` / `QUERY_REWRITER_EFFORT`. Chosen over Sonnet 5.5 because retrieval-eval recall was equal and it is cheaper.
 - **Complex plan generation:** start with `claude-haiku-5-5` at `effort: "high"`; move to `claude-sonnet-5-5` only if evals show Haiku can't handle the constraint satisfaction
 - **Embeddings for course search:** Use `voyage-3` or OpenAI `text-embedding-3-small` to embed course descriptions, then store in SQLite (Phase 1) or pgvector (Phase 2)
 
@@ -358,6 +363,15 @@ python build_embeddings.py
 cd backend
 python scripts/scrape_programs.py
 python scripts/enrich_all_courses.py
+
+# Advisor evals (real API calls; --no-judge skips the Opus judge)
+cd backend
+python scripts/eval_advisor.py                  # all cases
+python scripts/eval_advisor.py --only G3        # one case id
+python scripts/eval_advisor.py --category safety --reps 3
+python scripts/eval_advisor.py --no-judge --no-tools --model claude-sonnet-5-5
+python scripts/eval_advisor.py --question "..."  # ad-hoc, generic checks only
+python scripts/eval_retrieval.py                # retrieval evals
 
 # Tests
 cd backend

@@ -1,5 +1,6 @@
 """
-Tests for query_rewriter.py — the gated Sonnet 5.5 parse step before retrieval.
+Tests for query_rewriter.py — the always-on (except pure code lookups) planner
+step before retrieval.
 
 Mocking boundary: only the Anthropic client is faked (a MagicMock whose
 with_options() returns itself, so messages.create is the one network seam).
@@ -88,8 +89,44 @@ def _fake_client(create_result=None, side_effect=None) -> MagicMock:
         "I'm at French B2, any easy courses?",  # a language level, not breadth talk
     ],
 )
-def test_gate_skips_clear_messages(message):
+def test_clear_messages_are_not_hard_parses(message):
+    # is_hard_parse is the old "regex can't read this" detector; the planner
+    # still runs on most of these, but they get no interpretation note.
+    assert not query_rewriter.is_hard_parse(GUARD.check(message), message, HISTORY)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "intro philosophy",                 # casual level wording no regex maps to a year
+        "beginner econ course",
+        "what are good intro programming courses?",
+        "any second year CSC courses with low workload?",  # even filter-complete text runs: cheap and harmless
+    ],
+)
+def test_planner_runs_on_messages_that_name_no_course_code(message):
+    assert query_rewriter.should_rewrite(GUARD.check(message), message, [])
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "is CSC108 hard?",                   # a resolved code already drives retrieval
+        "should I take MAT137?",             # retired code: the guard maps it to replacements
+        "is it worth taking CSC148 in the summer?",
+        "?!",                                # nothing to interpret
+    ],
+)
+def test_planner_skips_resolved_code_lookups_and_wordless_messages(message):
     assert not query_rewriter.should_rewrite(GUARD.check(message), message, HISTORY)
+
+
+def test_planner_still_runs_for_hard_parse_that_also_names_a_code():
+    # Edge case: a known code must not hide an acronym the guard can't read.
+    message = "is PEY worth it after CSC148?"
+    checked = GUARD.check(message)
+    assert checked.known_codes
+    assert query_rewriter.should_rewrite(checked, message, [])
 
 
 @pytest.mark.parametrize(
@@ -110,14 +147,14 @@ def test_gate_triggers_on_messages_the_guard_cant_parse(message):
 def test_gate_triggers_on_follow_up_reference_only_when_there_is_history():
     message = "what about its prereqs?"
     checked = GUARD.check(message)
-    assert query_rewriter.should_rewrite(checked, message, HISTORY)
+    assert query_rewriter.is_hard_parse(checked, message, HISTORY)
     # With no earlier turns, "its" can't refer to anything the rewriter could resolve.
-    assert not query_rewriter.should_rewrite(checked, message, [])
+    assert not query_rewriter.is_hard_parse(checked, message, [])
 
 
 def test_gate_ignores_follow_up_words_when_message_names_a_course():
     message = "is it worth taking CSC148 in the summer?"
-    assert not query_rewriter.should_rewrite(GUARD.check(message), message, HISTORY)
+    assert not query_rewriter.is_hard_parse(GUARD.check(message), message, HISTORY)
 
 
 def test_gate_does_not_fire_for_codes_the_guard_explains_as_retired():
@@ -126,7 +163,7 @@ def test_gate_does_not_fire_for_codes_the_guard_explains_as_retired():
     checked = GUARD.check("should I take MAT137?")
     assert checked.unknown_codes == []
     assert "MAT137Y1" in checked.retired
-    assert not query_rewriter.should_rewrite(checked, "should I take MAT137?", [])
+    assert not query_rewriter.is_hard_parse(checked, "should I take MAT137?", [])
 
 
 # ── Kill switch ──────────────────────────────────────────────────────────────
@@ -147,15 +184,52 @@ def test_rewriter_disabled_without_api_key(monkeypatch):
 
 # ── API call ─────────────────────────────────────────────────────────────────
 
-def test_request_uses_sonnet_high_effort_structured_output_and_small_context():
+def test_model_and_effort_can_be_overridden_by_env(monkeypatch):
+    # The retrieval eval compares models by env var, so the override must reach the API call.
+    monkeypatch.setenv("QUERY_REWRITER_MODEL", "claude-haiku-5-5")
+    monkeypatch.setenv("QUERY_REWRITER_EFFORT", "low")
+    client = _fake_client(_reply(_payload()))
+    message = "intro philosophy"
+    query_rewriter.rewrite(message, GUARD.check(message), [], client)
+    kwargs = client.messages.create.call_args.kwargs
+    assert kwargs["model"] == "claude-haiku-5-5"
+    assert kwargs["output_config"]["effort"] == "low"
+
+
+def test_prompt_maps_casual_level_words_to_a_year():
+    # The year rules live in the prompt, so pin the phrases that motivated them.
+    prompt = query_rewriter._SYSTEM_PROMPT
+    # "winter"/"specialist": the planner once dropped these, hurting R12 and R9.
+    for phrase in ("intro", "beginner", "first course in", "never taken", "upper year", "winter", "specialist"):
+        assert phrase in prompt
+
+
+def test_plain_planner_result_only_improves_search_text_and_adds_no_note():
+    # Edge case: for an ordinary message with nothing added, the advisor should
+    # not be told about an unverified "interpretation".
+    message = "intro philosophy"
+    checked = GUARD.check(message)
+    interpretation = query_rewriter.Interpretation(**_payload(
+        search_query="introduction to philosophy", year=1,
+        interpretation="The student wants an introductory philosophy course.",
+    ))
+    quiet = query_rewriter.apply_interpretation(interpretation, checked, GUARD, always_note=False)
+    assert quiet.checked.search_text == "introduction to philosophy"
+    assert quiet.checked.year == 1  # the year filter is still adopted
+    assert quiet.advisor_note == ""
+    loud = query_rewriter.apply_interpretation(interpretation, checked, GUARD)
+    assert loud.advisor_note.startswith("INTERPRETATION")
+
+
+def test_request_uses_haiku_low_effort_structured_output_and_small_context():
     client = _fake_client(_reply(_payload()))
     message = "how do I get into the CS POSt?"
     query_rewriter.rewrite(message, GUARD.check(message), HISTORY, client)
 
     client.with_options.assert_called_once_with(timeout=15.0, max_retries=1)
     kwargs = client.messages.create.call_args.kwargs
-    assert kwargs["model"] == "claude-sonnet-5-5"
-    assert kwargs["output_config"]["effort"] == "high"
+    assert kwargs["model"] == "claude-haiku-5-5"
+    assert kwargs["output_config"]["effort"] == "low"
     assert kwargs["output_config"]["format"]["type"] == "json_schema"
     # Params Sonnet 5.5 rejects (or that would change thinking) must never be sent.
     for forbidden in ("temperature", "top_p", "top_k", "thinking", "tool_choice", "tools"):

@@ -255,3 +255,7 @@ backend/myuoft.db
 
 # Playwright MCP output (screenshots/traces from browser-driven testing)
 .playwright-mcp/
+# Eval run output (JSONL per run)
+backend/evals/results/
+# Local git worktrees for parallel agent work
+.worktrees/
